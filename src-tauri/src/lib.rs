@@ -1,6 +1,7 @@
 mod commands;
 mod connections;
 pub mod deriv;
+pub mod engine;
 mod events;
 mod logging;
 pub mod role;
