@@ -9,6 +9,7 @@ use tauri_specta::Event;
 
 use crate::deriv::messages::{balance, msg_type};
 use crate::deriv::{Account, ClientConfig, ClientEvent, ClientHandle, DerivError, RestClient};
+use crate::engine::runner::EngineHandle;
 use crate::events::{ConnectionChanged, ConnectionState, ConnectionStatus};
 use crate::role::Role;
 use crate::store::secrets::{TokenStore, mask};
@@ -24,10 +25,11 @@ pub struct Connections {
     rest: RestClient,
     tokens: Arc<dyn TokenStore>,
     slots: Arc<Mutex<HashMap<Role, Slot>>>,
+    engine: EngineHandle,
 }
 
 impl Connections {
-    pub fn new(rest: RestClient, tokens: Arc<dyn TokenStore>) -> Self {
+    pub fn new(rest: RestClient, tokens: Arc<dyn TokenStore>, engine: EngineHandle) -> Self {
         let slots = Role::ALL
             .into_iter()
             .map(|role| {
@@ -46,7 +48,26 @@ impl Connections {
             rest,
             tokens,
             slots: Arc::new(Mutex::new(slots)),
+            engine,
         }
+    }
+
+    pub fn state(&self, role: Role) -> ConnectionState {
+        self.slots.lock().unwrap()[&role].state.clone()
+    }
+
+    pub fn client(&self, role: Role) -> Option<ClientHandle> {
+        self.slots.lock().unwrap()[&role].client.clone()
+    }
+
+    fn ensure_idle(&self) -> Result<(), DerivError> {
+        if self.engine.is_running() {
+            return Err(DerivError::Api {
+                code: "SessionRunning".into(),
+                message: "Stop the session to change tokens or accounts.".into(),
+            });
+        }
+        Ok(())
     }
 
     pub fn snapshot(&self) -> Vec<ConnectionState> {
@@ -73,6 +94,7 @@ impl Connections {
         role: Role,
         token: &str,
     ) -> Result<Vec<Account>, DerivError> {
+        self.ensure_idle()?;
         let token = token.trim();
         let accounts = self.rest.accounts(token).await?;
 
@@ -100,6 +122,7 @@ impl Connections {
     }
 
     pub async fn clear_token(&self, app: &AppHandle, role: Role) -> Result<(), DerivError> {
+        self.ensure_idle()?;
         self.tokens.delete(role).map_err(keychain_error)?;
 
         let mut selection = settings::load_accounts(app);
@@ -120,6 +143,7 @@ impl Connections {
         role: Role,
         account_id: String,
     ) -> Result<(), DerivError> {
+        self.ensure_idle()?;
         let mut selection = settings::load_accounts(app);
 
         if selection.get(role.other()) == Some(account_id.as_str()) {
@@ -181,6 +205,10 @@ impl Connections {
         client
             .subscribe(json!({"balance": 1, "subscribe": 1}))
             .await;
+        // The master's trades drive the log; the follower's confirm buys even when a reply is lost.
+        client
+            .subscribe(json!({"transaction": 1, "subscribe": 1}))
+            .await;
 
         {
             let mut slots = self.slots.lock().unwrap();
@@ -193,6 +221,7 @@ impl Connections {
         tokio::spawn(forward(
             app.clone(),
             self.slots.clone(),
+            self.engine.clone(),
             role,
             generation,
             events,
@@ -210,6 +239,7 @@ impl Connections {
 async fn forward(
     app: AppHandle,
     slots: Arc<Mutex<HashMap<Role, Slot>>>,
+    engine: EngineHandle,
     role: Role,
     generation: u64,
     mut events: tokio::sync::mpsc::Receiver<ClientEvent>,
@@ -221,6 +251,8 @@ async fn forward(
         if slot.generation != generation {
             return;
         }
+
+        engine.feed(role, event.clone());
 
         let state = &mut slot.state;
         let changed = match event {

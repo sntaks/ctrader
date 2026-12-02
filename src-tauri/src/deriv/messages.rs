@@ -55,6 +55,38 @@ pub fn balance(message: &Value) -> Option<(f64, String)> {
     Some((amount, currency.to_string()))
 }
 
+/// Field names and JSON types of an object, never its values: safe to log.
+pub fn shape(value: &Value) -> String {
+    let Some(object) = value.as_object() else {
+        return String::new();
+    };
+
+    object
+        .iter()
+        .map(|(key, value)| {
+            let kind = match value {
+                Value::Null => "null",
+                Value::Bool(_) => "bool",
+                Value::Number(_) => "number",
+                Value::String(_) => "string",
+                Value::Array(_) => "array",
+                Value::Object(_) => "object",
+            };
+            format!("{key}:{kind}")
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// A Deriv ID as text, whether it arrived as a number or a string.
+pub fn id(value: &Value) -> Option<String> {
+    match value {
+        Value::Number(n) => Some(n.to_string()),
+        Value::String(s) if !s.is_empty() => Some(s.clone()),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -78,5 +110,12 @@ mod tests {
             json!({"msg_type": "buy", "error": {"code": "InsufficientBalance", "message": "x"}});
         assert_eq!(ws_error(&err).unwrap().code(), "InsufficientBalance");
         assert!(ws_error(&msg).is_none());
+    }
+
+    #[test]
+    fn shape_lists_types_not_values() {
+        assert_eq!(shape(&json!({"a": "secret", "b": 1})), "a:string,b:number");
+        assert_eq!(id(&json!(12)), Some("12".into()));
+        assert_eq!(id(&json!("")), None);
     }
 }

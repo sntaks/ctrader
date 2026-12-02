@@ -12,11 +12,18 @@ export const commands = {
 	clearToken: (role: Role, options?: InvokeOptions) => __TAURI_INVOKE<null>("clear_token", { role }, options),
 	listAccounts: (role: Role, options?: InvokeOptions) => __TAURI_INVOKE<AccountInfo_Serialize[]>("list_accounts", { role }, options),
 	selectAccount: (role: Role, accountId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("select_account", { role, accountId }, options),
+	loadSettings: (options?: InvokeOptions) => __TAURI_INVOKE<SessionSettings_Serialize>("load_settings", undefined, options),
+	startSession: (settings: SessionSettings_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<null>("start_session", { settings }, options),
+	stopSession: (options?: InvokeOptions) => __TAURI_INVOKE<void>("stop_session", undefined, options),
+	engineState: (options?: InvokeOptions) => __TAURI_INVOKE<EngineSnapshot_Serialize | null>("engine_state", undefined, options),
+	matchHistory: (options?: InvokeOptions) => __TAURI_INVOKE<MatchRecord_Serialize[]>("match_history", undefined, options),
 };
 
 /** Events */
 export const events = {
 	connectionChanged: makeEvent<ConnectionChanged_Serialize, ConnectionChanged_Deserialize>("connection-changed"),
+	engineChanged: makeEvent<EngineChanged_Serialize, EngineChanged_Deserialize>("engine-changed"),
+	matchChanged: makeEvent<MatchChanged_Serialize, MatchChanged_Deserialize>("match-changed"),
 };
 
 /* Types */
@@ -75,11 +82,183 @@ export type ConnectionState_Serialize = {
 
 export type ConnectionStatus = "noToken" | "noAccount" | "connecting" | "connected" | "reconnecting" | "failed";
 
+export type EngineChanged = EngineChanged_Serialize | EngineChanged_Deserialize;
+
+export type EngineChanged_Deserialize = EngineSnapshot_Deserialize;
+
+export type EngineChanged_Serialize = EngineSnapshot_Serialize;
+
+export type EngineSnapshot = EngineSnapshot_Serialize | EngineSnapshot_Deserialize;
+
+export type EngineSnapshot_Deserialize = {
+	running: boolean,
+	phase: PhaseView,
+	stopReason?: StopReason | null,
+	pattern?: string | null,
+	log: string,
+	/**  How much of the pattern the log has built (for highlighting). */
+	progress: number,
+	stats: Stats,
+	notice?: string | null,
+};
+
+export type EngineSnapshot_Serialize = {
+	running: boolean,
+	phase: PhaseView,
+	stopReason: StopReason | null,
+	pattern: string | null,
+	log: string,
+	/**  How much of the pattern the log has built (for highlighting). */
+	progress: number,
+	stats: Stats,
+	notice: string | null,
+};
+
+export type FieldError = {
+	field: string,
+	message: string,
+};
+
+export type Limits = Limits_Serialize | Limits_Deserialize;
+
+export type Limits_Deserialize = {
+	maxWins?: number | null,
+	maxLosses?: number | null,
+	maxTrades?: number | null,
+	takeProfit?: number | null,
+	stopLoss?: number | null,
+};
+
+export type Limits_Serialize = {
+	maxWins: number | null,
+	maxLosses: number | null,
+	maxTrades: number | null,
+	takeProfit: number | null,
+	stopLoss: number | null,
+};
+
+export type MatchChanged = MatchChanged_Serialize | MatchChanged_Deserialize;
+
+export type MatchChanged_Deserialize = MatchRecord_Deserialize;
+
+export type MatchChanged_Serialize = MatchRecord_Serialize;
+
+export type MatchRecord = MatchRecord_Serialize | MatchRecord_Deserialize;
+
+export type MatchRecord_Deserialize = {
+	matchId: string,
+	/**  Unix milliseconds. */
+	matchedAt: number | null,
+	masterContractId: string,
+	symbol: string,
+	contractType: string,
+	logSnapshot: string,
+	pattern: string,
+	stake: number | null,
+	status: MatchStatus,
+	followerContractId?: string | null,
+	profit?: number | null,
+	message?: string | null,
+};
+
+export type MatchRecord_Serialize = {
+	matchId: string,
+	/**  Unix milliseconds. */
+	matchedAt: number | null,
+	masterContractId: string,
+	symbol: string,
+	contractType: string,
+	logSnapshot: string,
+	pattern: string,
+	stake: number | null,
+	status: MatchStatus,
+	followerContractId: string | null,
+	profit: number | null,
+	message: string | null,
+};
+
+export type MatchStatus = "buySent" | "buyUnknown" | "open" | "won" | "lost" | "buyFailed";
+
+export type MaxMartingaleAction = 
+/**  Stop the session once the losing streak passes the last martingale level. */
+"stop" | 
+/**  Keep trading at the last martingale level. */
+"continue";
+
+export type PhaseView = "idle" | "armed" | "buySent" | "buyUnknown" | "open" | "stopped";
+
 export type Role = "master" | "follower";
+
+export type SessionSettings = SessionSettings_Serialize | SessionSettings_Deserialize;
+
+export type SessionSettings_Deserialize = {
+	pattern: string,
+	stake: StakeSettings,
+	filter: TradeFilter,
+	limits: Limits_Deserialize,
+};
+
+export type SessionSettings_Serialize = {
+	pattern: string,
+	stake: StakeSettings,
+	filter: TradeFilter,
+	limits: Limits_Serialize,
+};
+
+export type StakeSettings = {
+	stake: number | null,
+	followMasterStake: boolean,
+	/**  Turns martingale and compound off. */
+	safeMode: boolean,
+	/**  ≥ 1. Martingale and compound only apply when it is above 1. */
+	multiplier: number | null,
+	/**  Consecutive follower losses before martingale starts (≥ 1). */
+	martingaleAfter: number,
+	/**  Martingale levels; 0 = off. */
+	maxMartingale: number,
+	onMaxMartingale: MaxMartingaleAction,
+	/**  Compound levels after consecutive wins; 0 = off. */
+	maxCompound: number,
+	maxStake: number | null,
+};
+
+export type Stats = {
+	matches: number,
+	trades: number,
+	wins: number,
+	losses: number,
+	profit: number | null,
+};
+
+export type StopReason = "user" | "maxWins" | "maxLosses" | "maxTrades" | "takeProfit" | "stopLoss" | "maxMartingale" | 
+/**  A connection was lost for good (e.g. the token was revoked). */
+"connectionLost";
+
+export type TradeFilter = {
+	/**  Deriv `underlying_symbol`s, e.g. `R_10`, `1HZ100V`, `frxEURUSD`. */
+	symbols: string[],
+	tradeTypes: TradeTypeGroup[],
+};
+
+export type TradeTypeGroup = 
+/**  Digit Matches */
+"DM" | 
+/**  Digit Differs */
+"DD" | 
+/**  Digit Odd/Even */
+"OE" | 
+/**  Digit Under/Over */
+"UO" | 
+/**  Touch/No Touch */
+"TNT" | 
+/**  Rise/Fall */
+"RF";
 
 export type UiError = {
 	code: string,
 	message: string,
+	/**  Per-field problems, for the settings form. */
+	fields: FieldError[],
 };
 
 /* Tauri Specta runtime */

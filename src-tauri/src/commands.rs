@@ -2,10 +2,14 @@ use serde::Serialize;
 use specta::Type;
 use tauri::{AppHandle, State};
 
+use crate::bridge::MatchHistory;
 use crate::connections::Connections;
 use crate::deriv::{Account, DerivError};
-use crate::events::ConnectionState;
+use crate::engine::runner::{EngineHandle, EngineSnapshot, MatchRecord, StartError};
+use crate::engine::session::{FieldError, SessionSettings};
+use crate::events::{ConnectionState, ConnectionStatus};
 use crate::role::Role;
+use crate::store::settings;
 
 #[derive(Serialize, Type)]
 #[serde(rename_all = "camelCase")]
@@ -18,14 +22,23 @@ pub struct AppInfo {
 pub struct UiError {
     pub code: String,
     pub message: String,
+    /// Per-field problems, for the settings form.
+    pub fields: Vec<FieldError>,
+}
+
+impl UiError {
+    fn new(code: &str, message: impl Into<String>) -> Self {
+        Self {
+            code: code.into(),
+            message: message.into(),
+            fields: Vec::new(),
+        }
+    }
 }
 
 impl From<DerivError> for UiError {
     fn from(error: DerivError) -> Self {
-        Self {
-            code: error.code().to_string(),
-            message: error.to_string(),
-        }
+        Self::new(error.code(), error.to_string())
     }
 }
 
@@ -106,4 +119,94 @@ pub async fn select_account(
     account_id: String,
 ) -> Result<(), UiError> {
     Ok(connections.select_account(&app, role, account_id).await?)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn load_settings(app: AppHandle) -> SessionSettings {
+    settings::load_session(&app)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn start_session(
+    app: AppHandle,
+    connections: State<'_, Connections>,
+    engine: State<'_, EngineHandle>,
+    settings: SessionSettings,
+) -> Result<(), UiError> {
+    let master = connections.state(Role::Master);
+    let follower = connections.state(Role::Follower);
+
+    for state in [&master, &follower] {
+        if state.status != ConnectionStatus::Connected {
+            return Err(UiError::new(
+                "NotConnected",
+                format!(
+                    "Connect the {} account before starting.",
+                    state.role.as_str()
+                ),
+            ));
+        }
+    }
+    let (Some(master_client), Some(follower_client)) = (
+        connections.client(Role::Master),
+        connections.client(Role::Follower),
+    ) else {
+        return Err(UiError::new(
+            "NotConnected",
+            "Connect both accounts before starting.",
+        ));
+    };
+    let Some(currency) = follower.currency.clone() else {
+        return Err(UiError::new(
+            "NotConnected",
+            "Waiting for the follower balance; try again in a moment.",
+        ));
+    };
+
+    match engine
+        .start(settings.clone(), master_client, follower_client, currency)
+        .await
+    {
+        Ok(()) => {
+            if let Err(error) = settings::save_session(&app, &settings) {
+                tracing::warn!(%error, "could not save the session settings");
+            }
+            Ok(())
+        }
+        Err(StartError::AlreadyRunning) => Err(UiError::new(
+            "SessionRunning",
+            "A session is already running.",
+        )),
+        Err(StartError::InvalidSettings(fields)) => Err(UiError {
+            code: "InvalidSettings".into(),
+            message: fields
+                .iter()
+                .map(|f| f.message.as_str())
+                .collect::<Vec<_>>()
+                .join(" "),
+            fields,
+        }),
+    }
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn stop_session(engine: State<'_, EngineHandle>) {
+    engine.stop();
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn engine_state(
+    engine: State<'_, EngineHandle>,
+) -> Result<Option<EngineSnapshot>, UiError> {
+    Ok(engine.snapshot().await)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn match_history(history: State<'_, MatchHistory>) -> Vec<MatchRecord> {
+    history.list()
 }

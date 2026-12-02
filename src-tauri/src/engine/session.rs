@@ -151,6 +151,8 @@ pub enum StopReason {
     TakeProfit,
     StopLoss,
     MaxMartingale,
+    /// A connection was lost for good (e.g. the token was revoked).
+    ConnectionLost,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -402,6 +404,13 @@ impl Session {
         if self.phase == Phase::Armed {
             self.phase = Phase::Stopped(StopReason::User);
         }
+    }
+
+    /// End the session now, even mid-trade: used when a connection is gone for good. An open
+    /// contract still settles on Deriv; it is just no longer tracked here.
+    pub fn abort(&mut self, reason: StopReason) {
+        self.stop_requested = true;
+        self.phase = Phase::Stopped(reason);
     }
 
     /// The first auto-stop limit reached, checked after every settled follower trade.

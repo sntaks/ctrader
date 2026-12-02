@@ -1,3 +1,4 @@
+mod bridge;
 mod commands;
 mod connections;
 pub mod deriv;
@@ -12,8 +13,11 @@ use std::sync::Arc;
 use tauri::Manager;
 use tauri_specta::{Builder, collect_commands, collect_events};
 
+use bridge::{MatchHistory, TauriSink};
 use connections::Connections;
+use deriv::limiter::{RateLimiter, TRADE_BUCKET_PER_MINUTE};
 use deriv::{DerivConfig, RestClient};
+use engine::runner::EngineHandle;
 use store::secrets::KeyringStore;
 
 pub fn specta_builder() -> Builder<tauri::Wry> {
@@ -25,8 +29,17 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
             commands::clear_token,
             commands::list_accounts,
             commands::select_account,
+            commands::load_settings,
+            commands::start_session,
+            commands::stop_session,
+            commands::engine_state,
+            commands::match_history,
         ])
-        .events(collect_events![events::ConnectionChanged])
+        .events(collect_events![
+            events::ConnectionChanged,
+            events::EngineChanged,
+            events::MatchChanged,
+        ])
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -62,9 +75,23 @@ pub fn run() {
             if config.app_id.is_none() {
                 tracing::error!("built without DERIV_APP_ID; Deriv will reject every request");
             }
+            let history = MatchHistory::default();
+            let sink = TauriSink {
+                app: app.handle().clone(),
+                history: history.clone(),
+            };
+            let limiter = Arc::new(RateLimiter::new(TRADE_BUCKET_PER_MINUTE));
+            let engine = {
+                let _runtime = tauri::async_runtime::handle().inner().enter();
+                EngineHandle::spawn(Box::new(sink), limiter)
+            };
+
+            app.manage(history);
+            app.manage(engine.clone());
             app.manage(Connections::new(
                 RestClient::new(config),
                 Arc::new(KeyringStore::default()),
+                engine,
             ));
 
             let handle = app.handle().clone();

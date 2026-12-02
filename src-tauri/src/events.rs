@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use specta::Type;
 
+use crate::engine::runner::{EngineSnapshot, MatchRecord};
 use crate::role::Role;
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Type)]
@@ -45,3 +46,9 @@ impl ConnectionState {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type, tauri_specta::Event)]
 pub struct ConnectionChanged(pub ConnectionState);
+
+#[derive(Debug, Clone, Serialize, Type, tauri_specta::Event)]
+pub struct EngineChanged(pub EngineSnapshot);
+
+#[derive(Debug, Clone, Serialize, Type, tauri_specta::Event)]
+pub struct MatchChanged(pub MatchRecord);

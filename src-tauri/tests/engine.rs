@@ -1,0 +1,394 @@
+//! End to end against the mock Deriv: master trades in, follower buys out, settlement back.
+
+mod mock_deriv;
+
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use deriv_copy_trader_lib::deriv::limiter::RateLimiter;
+use deriv_copy_trader_lib::deriv::{ClientConfig, ClientHandle, DerivConfig, RestClient};
+use deriv_copy_trader_lib::engine::runner::{
+    EngineHandle, EngineSink, EngineSnapshot, MatchRecord, MatchStatus, PhaseView,
+};
+use deriv_copy_trader_lib::engine::session::{Limits, SessionSettings, StopReason};
+use deriv_copy_trader_lib::role::Role;
+use mock_deriv::{BuyMode, Mock};
+use serde_json::{Value, json};
+use tokio::sync::mpsc;
+use tokio::time::timeout;
+
+#[derive(Debug)]
+enum Out {
+    Snapshot(EngineSnapshot),
+    Match(MatchRecord),
+}
+
+struct ChannelSink(mpsc::UnboundedSender<Out>);
+
+impl EngineSink for ChannelSink {
+    fn snapshot(&mut self, snapshot: &EngineSnapshot) {
+        let _ = self.0.send(Out::Snapshot(snapshot.clone()));
+    }
+
+    fn record_match(&mut self, record: &MatchRecord) -> Result<(), String> {
+        let _ = self.0.send(Out::Match(record.clone()));
+        Ok(())
+    }
+}
+
+struct Harness {
+    mock: Arc<Mock>,
+    engine: EngineHandle,
+    out: mpsc::UnboundedReceiver<Out>,
+}
+
+fn config() -> ClientConfig {
+    ClientConfig {
+        ping_interval: Duration::from_secs(30),
+        pong_timeout: Duration::from_secs(10),
+        request_timeout: Duration::from_secs(2),
+        backoff_base: Duration::from_millis(50),
+        backoff_max: Duration::from_millis(200),
+        healthy_after: Duration::from_secs(60),
+    }
+}
+
+/// A digit contract the parser can copy.
+fn digit_contract() -> Value {
+    json!({"contract_type": "DIGITEVEN", "underlying_symbol": "R_50", "tick_count": 1})
+}
+
+async fn start(settings: SessionSettings) -> Harness {
+    let mock = mock_deriv::start().await;
+    let rest = RestClient::new(DerivConfig {
+        rest_base: mock.base(),
+        app_id: Some(mock_deriv::APP_ID.into()),
+    });
+    let (sink, out) = mpsc::unbounded_channel();
+    let engine = EngineHandle::spawn(Box::new(ChannelSink(sink)), Arc::new(RateLimiter::new(80)));
+
+    let mut clients = Vec::new();
+    for (role, account) in [
+        (Role::Master, mock_deriv::MASTER),
+        (Role::Follower, mock_deriv::FOLLOWER),
+    ] {
+        let (client, mut events) = ClientHandle::spawn(
+            rest.clone(),
+            mock_deriv::TOKEN.into(),
+            account.into(),
+            config(),
+        );
+        client
+            .subscribe(json!({"transaction": 1, "subscribe": 1}))
+            .await;
+        let feed = engine.clone();
+        tokio::spawn(async move {
+            while let Some(event) = events.recv().await {
+                feed.feed(role, event);
+            }
+        });
+        clients.push(client);
+    }
+
+    eventually(
+        || mock.received_of("transaction") >= 2,
+        "both accounts subscribed",
+    )
+    .await;
+    engine
+        .start(
+            settings,
+            clients[0].clone(),
+            clients[1].clone(),
+            "USD".into(),
+        )
+        .await
+        .expect("session starts");
+
+    Harness { mock, engine, out }
+}
+
+async fn eventually(condition: impl Fn() -> bool, what: &str) {
+    timeout(Duration::from_secs(5), async {
+        while !condition() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for: {what}"));
+}
+
+impl Harness {
+    async fn snapshot_where(
+        &mut self,
+        wanted: impl Fn(&EngineSnapshot) -> bool,
+        what: &str,
+    ) -> EngineSnapshot {
+        timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(Out::Snapshot(s)) = self.out.recv().await
+                    && wanted(&s)
+                {
+                    return s;
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for snapshot: {what}"))
+    }
+
+    async fn match_where(
+        &mut self,
+        wanted: impl Fn(&MatchRecord) -> bool,
+        what: &str,
+    ) -> MatchRecord {
+        timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(Out::Match(m)) = self.out.recv().await
+                    && wanted(&m)
+                {
+                    return m;
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for match: {what}"))
+    }
+
+    /// The master wins one trade, so the log reads `…1`.
+    async fn master_wins(&mut self) {
+        let contract = self.mock.master_buys(digit_contract(), 1.0, true);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        self.mock.settle(contract, 0.95);
+    }
+
+    async fn open_match(&mut self) -> MatchRecord {
+        self.master_wins().await;
+        self.snapshot_where(|s| s.log.ends_with('1'), "a master win logged")
+            .await;
+        self.mock.master_buys(digit_contract(), 2.0, true);
+        self.match_where(|m| m.status == MatchStatus::Open, "follower contract open")
+            .await
+    }
+}
+
+fn settings(pattern: &str) -> SessionSettings {
+    SessionSettings {
+        pattern: pattern.into(),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn copies_the_next_master_buy_after_a_match_and_settles_it() {
+    let mut h = start(settings("1")).await;
+
+    // No outcome yet: the first master buy is not copied.
+    h.mock.master_buys(digit_contract(), 1.0, true);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(h.mock.buys.load(Ordering::SeqCst), 0);
+
+    let open = h.open_match().await;
+    assert_eq!(open.log_snapshot, "1");
+    assert_eq!(
+        (
+            open.symbol.as_str(),
+            open.contract_type.as_str(),
+            open.stake
+        ),
+        ("R_50", "DIGITEVEN", 1.0)
+    );
+
+    let proposal = &h.mock.requests_of("proposal")[0];
+    assert_eq!(proposal["underlying_symbol"], "R_50");
+    assert_eq!(proposal["contract_type"], "DIGITEVEN");
+    assert_eq!(
+        (
+            proposal["duration"].clone(),
+            proposal["duration_unit"].clone()
+        ),
+        (json!(1), json!("t"))
+    );
+    assert_eq!(proposal["currency"], "USD");
+
+    let follower_contract: u64 = open.follower_contract_id.unwrap().parse().unwrap();
+    h.mock.settle(follower_contract, 0.9);
+
+    let won = h
+        .match_where(|m| m.status == MatchStatus::Won, "follower won")
+        .await;
+    assert_eq!(won.profit, Some(0.9));
+    let snapshot = h
+        .snapshot_where(|s| s.stats.trades == 1, "stats updated")
+        .await;
+    assert_eq!((snapshot.phase, snapshot.stats.wins), (PhaseView::Armed, 1));
+}
+
+#[tokio::test]
+async fn never_buys_twice_while_a_follower_trade_is_open() {
+    let mut h = start(settings("1")).await;
+    h.open_match().await;
+
+    // The log matches again, and the master buys again, while the follower trade is open.
+    h.master_wins().await;
+    h.snapshot_where(|s| s.log == "1", "outcome logged while open")
+        .await;
+    h.mock.master_buys(digit_contract(), 1.0, true);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    assert_eq!(h.mock.buys.load(Ordering::SeqCst), 1);
+    assert_eq!(h.mock.received_of("proposal"), 1);
+}
+
+#[tokio::test]
+async fn recovers_an_open_contract_that_settled_during_a_disconnect() {
+    let mut h = start(settings("1")).await;
+    let open = h.open_match().await;
+    let follower_contract: u64 = open.follower_contract_id.unwrap().parse().unwrap();
+
+    h.mock.go_offline().await;
+    h.mock.settle(follower_contract, -1.0); // nobody is listening
+    h.mock.go_online();
+
+    let lost = h
+        .match_where(|m| m.status == MatchStatus::Lost, "settlement recovered")
+        .await;
+    assert_eq!(lost.profit, Some(-1.0));
+    assert_eq!(h.mock.buys.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_lost_buy_reply_is_reconciled_without_buying_again() {
+    let mut h = start(settings("1")).await;
+    *h.mock.buy_mode.lock().unwrap() = BuyMode::DropBeforeReply;
+
+    h.master_wins().await;
+    h.snapshot_where(|s| s.log == "1", "master win").await;
+    h.mock.master_buys(digit_contract(), 2.0, true);
+
+    h.match_where(
+        |m| m.status == MatchStatus::BuyUnknown,
+        "buy outcome unknown",
+    )
+    .await;
+    *h.mock.buy_mode.lock().unwrap() = BuyMode::Normal;
+
+    let open = h
+        .match_where(|m| m.status == MatchStatus::Open, "found by reconciling")
+        .await;
+    assert_eq!(
+        open.follower_contract_id,
+        Some(h.mock.follower_contracts()[0].to_string())
+    );
+    assert_eq!(h.mock.buys.load(Ordering::SeqCst), 1, "never re-sent");
+    assert!(h.mock.received_of("portfolio") >= 1);
+}
+
+#[tokio::test]
+async fn a_rejected_buy_fails_the_match_and_rearms() {
+    let mut h = start(settings("1")).await;
+    *h.mock.buy_mode.lock().unwrap() = BuyMode::Reject("InsufficientBalance");
+
+    h.master_wins().await;
+    h.snapshot_where(|s| s.log == "1", "master win").await;
+    h.mock.master_buys(digit_contract(), 2.0, true);
+
+    let failed = h
+        .match_where(|m| m.status == MatchStatus::BuyFailed, "buy failed")
+        .await;
+    assert!(failed.message.unwrap().contains("enough balance"));
+    let snapshot = h
+        .snapshot_where(
+            |s| s.phase == PhaseView::Armed && s.log.is_empty(),
+            "re-armed",
+        )
+        .await;
+    assert_eq!(snapshot.stats.trades, 0);
+}
+
+#[tokio::test]
+async fn a_rate_limited_proposal_fails_without_buying() {
+    let mut h = start(settings("1")).await;
+    *h.mock.proposal_error.lock().unwrap() = Some("RateLimit");
+
+    h.master_wins().await;
+    h.snapshot_where(|s| s.log == "1", "master win").await;
+    h.mock.master_buys(digit_contract(), 2.0, true);
+
+    let failed = h
+        .match_where(|m| m.status == MatchStatus::BuyFailed, "proposal refused")
+        .await;
+    assert!(failed.message.unwrap().contains("rate limit"));
+    assert_eq!(h.mock.received_of("buy"), 0);
+}
+
+#[tokio::test]
+async fn backfills_master_trades_settled_during_a_disconnect() {
+    let mut h = start(settings("10")).await;
+    let first = h.mock.master_buys(digit_contract(), 1.0, true);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    h.mock.settle(first, 0.95);
+    h.snapshot_where(|s| s.log == "1", "first win").await;
+
+    // While the master is offline it buys and loses; only the backfill can see it.
+    h.mock.go_offline().await;
+    let second = h.mock.master_buys(digit_contract(), 1.0, true);
+    h.mock.settle(second, -1.0);
+    h.mock.go_online();
+
+    h.snapshot_where(|s| s.log == "10", "loss backfilled after the win")
+        .await;
+    assert!(h.mock.received_of("profit_table") >= 1);
+}
+
+#[tokio::test]
+async fn scores_a_sale_whose_buy_was_never_seen() {
+    let mut h = start(settings("11")).await;
+    let before_start = h.mock.master_buys(digit_contract(), 1.0, false);
+    h.mock.settle(before_start, 0.95);
+
+    h.snapshot_where(|s| s.log == "1", "looked up and logged")
+        .await;
+}
+
+#[tokio::test]
+async fn an_auto_stop_limit_ends_the_session_after_settlement() {
+    let mut h = start(SessionSettings {
+        limits: Limits {
+            max_trades: Some(1),
+            ..Default::default()
+        },
+        ..settings("1")
+    })
+    .await;
+    let open = h.open_match().await;
+    h.mock
+        .settle(open.follower_contract_id.unwrap().parse().unwrap(), 0.9);
+
+    let snapshot = h
+        .snapshot_where(|s| s.phase == PhaseView::Stopped, "stopped")
+        .await;
+    assert_eq!(snapshot.stop_reason, Some(StopReason::MaxTrades));
+    assert!(!snapshot.running && !h.engine.is_running());
+}
+
+#[tokio::test]
+async fn stop_mid_trade_waits_for_settlement() {
+    let mut h = start(settings("1")).await;
+    let open = h.open_match().await;
+
+    h.engine.stop();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(h.engine.is_running(), "still tracking the open trade");
+
+    h.mock
+        .settle(open.follower_contract_id.unwrap().parse().unwrap(), 0.9);
+    let snapshot = h
+        .snapshot_where(|s| s.phase == PhaseView::Stopped, "stopped after settling")
+        .await;
+    assert_eq!(
+        (snapshot.stop_reason, snapshot.stats.wins),
+        (Some(StopReason::User), 1)
+    );
+}

@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use serde_json::Value;
 
-use crate::deriv::messages::number;
+use crate::deriv::messages::{id, number};
 
 /// How many scored contract IDs are remembered to ignore repeats (e.g. a backfill overlapping the stream).
 const RECORDED_MEMORY: usize = 500;
@@ -62,6 +62,14 @@ impl MasterTracker {
         self.record(contract_id, win)
     }
 
+    /// Score a closed contract from a `profit_table` row (gap backfill).
+    pub fn outcome_from_row(&mut self, row: &Value) -> Option<MasterEvent> {
+        let contract_id = id(&row["contract_id"])?;
+        let win = number(&row["sell_price"])? - number(&row["buy_price"])? > 0.0;
+        self.buy_prices.remove(&contract_id);
+        self.record(contract_id, win)
+    }
+
     fn record(&mut self, contract_id: String, win: bool) -> Option<MasterEvent> {
         if !self.recorded.insert(contract_id.clone()) {
             return None;
@@ -86,14 +94,6 @@ pub fn contract_profit(contract: &Value) -> Option<f64> {
 
     number(&contract["profit"])
         .or_else(|| Some(number(&contract["sell_price"])? - number(&contract["buy_price"])?))
-}
-
-fn id(value: &Value) -> Option<String> {
-    match value {
-        Value::Number(n) => Some(n.to_string()),
-        Value::String(s) if !s.is_empty() => Some(s.clone()),
-        _ => None,
-    }
 }
 
 #[cfg(test)]
@@ -200,6 +200,27 @@ mod tests {
         let sold = json!({"contract_id": 1, "is_sold": 1, "profit": 1.0});
         assert_eq!(tracker.outcome_from_contract(&sold), None);
         assert_eq!(tracker.on_transaction(&tx("sell", 1, 2.0)), None);
+    }
+
+    #[test]
+    fn backfill_rows_score_once_alongside_the_stream() {
+        let mut tracker = MasterTracker::default();
+        tracker.on_transaction(&tx("buy", 1, -1.0));
+        assert_eq!(
+            tracker.on_transaction(&tx("sell", 1, 2.0)),
+            outcome("1", true)
+        );
+
+        let rows = [
+            json!({"contract_id": 1, "buy_price": "1.00", "sell_price": "2.00"}),
+            json!({"contract_id": 2, "buy_price": "1.00", "sell_price": "0.00"}),
+        ];
+        assert_eq!(
+            tracker.outcome_from_row(&rows[0]),
+            None,
+            "already scored live"
+        );
+        assert_eq!(tracker.outcome_from_row(&rows[1]), outcome("2", false));
     }
 
     #[test]

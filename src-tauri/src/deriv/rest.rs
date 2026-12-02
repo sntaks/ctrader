@@ -196,27 +196,7 @@ async fn error_from(response: Response) -> DerivError {
 
 /// The accounts schema is undocumented: log its field names and JSON types (never values) to spot changes.
 fn log_shape(data: &Value) {
-    let Some(first) = data
-        .as_array()
-        .and_then(|a| a.first())
-        .and_then(Value::as_object)
-    else {
-        return;
-    };
-    let shape: Vec<String> = first
-        .iter()
-        .map(|(key, value)| {
-            let kind = match value {
-                Value::Null => "null",
-                Value::Bool(_) => "bool",
-                Value::Number(_) => "number",
-                Value::String(_) => "string",
-                Value::Array(_) => "array",
-                Value::Object(_) => "object",
-            };
-            format!("{key}:{kind}")
-        })
-        .collect();
-
-    tracing::debug!(shape = %shape.join(","), "Deriv accounts response shape");
+    if let Some(first) = data.as_array().and_then(|a| a.first()) {
+        tracing::debug!(shape = %super::messages::shape(first), "Deriv accounts response shape");
+    }
 }

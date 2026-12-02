@@ -1,11 +1,12 @@
-//! A local stand-in for Deriv: the REST accounts/OTP endpoints and an OTP-authenticated WebSocket.
+//! A local stand-in for Deriv: REST accounts/OTP and an OTP-authenticated WebSocket that can play
+//! master trades, take follower buys and settle contracts.
 
 #![allow(dead_code)]
 
-use std::collections::HashSet;
-use std::sync::Arc;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::Router;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -18,17 +19,47 @@ use tokio::sync::broadcast;
 
 pub const TOKEN: &str = "good-token";
 pub const APP_ID: &str = "1234";
+pub const MASTER: &str = "DOT100";
+pub const FOLLOWER: &str = "DOT200";
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum BuyMode {
+    Normal,
+    /// Open the contract, then drop the socket before replying.
+    DropBeforeReply,
+    Reject(&'static str),
+}
+
+#[derive(Clone)]
+enum Push {
+    Transaction { account: String, message: Value },
+    Contract { contract_id: u64, message: Value },
+}
+
+struct Contract {
+    account: String,
+    poc: Value,
+}
 
 pub struct Mock {
     pub otp_calls: AtomicUsize,
     pub sessions: AtomicUsize,
+    /// Sockets open right now.
+    pub open_sockets: AtomicUsize,
+    /// While set, no new socket can be opened (OTP requests fail).
+    pub offline: AtomicBool,
+    pub buys: AtomicUsize,
     pub received: Mutex<Vec<Value>>,
-    /// When set, the REST endpoints answer 429.
     pub rate_limited: AtomicBool,
-    /// When set, pings get no answer.
     pub silent_pings: AtomicBool,
-    issued: Mutex<HashSet<String>>,
+    pub buy_mode: Mutex<BuyMode>,
+    /// When set, proposals fail with this Deriv error code.
+    pub proposal_error: Mutex<Option<&'static str>>,
+    issued: Mutex<HashMap<String, String>>,
+    contracts: Mutex<HashMap<u64, Contract>>,
+    next_contract: AtomicU64,
     drop_all: broadcast::Sender<()>,
+    push: broadcast::Sender<Push>,
     addr: Mutex<String>,
 }
 
@@ -42,6 +73,19 @@ impl Mock {
         let _ = self.drop_all.send(());
     }
 
+    /// Drop every socket and refuse new ones until [`Mock::go_online`].
+    pub async fn go_offline(&self) {
+        self.offline.store(true, Ordering::SeqCst);
+        self.drop_sockets();
+        while self.open_sockets.load(Ordering::SeqCst) > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }
+
+    pub fn go_online(&self) {
+        self.offline.store(false, Ordering::SeqCst);
+    }
+
     pub fn received_of(&self, key: &str) -> usize {
         self.received
             .lock()
@@ -50,20 +94,148 @@ impl Mock {
             .filter(|m| m.get(key).is_some())
             .count()
     }
+
+    pub fn requests_of(&self, key: &str) -> Vec<Value> {
+        self.received
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|m| m.get(key).is_some())
+            .cloned()
+            .collect()
+    }
+
+    /// The master buys a contract with these `proposal_open_contract` fields. With `announce`
+    /// unset the buy is never streamed (as if made before the session started).
+    pub fn master_buys(&self, fields: Value, buy_price: f64, announce: bool) -> u64 {
+        let contract_id = self.open_contract(MASTER, fields, buy_price);
+        if announce {
+            self.announce_buy(MASTER, contract_id);
+        }
+        contract_id
+    }
+
+    /// Close a contract at `profit`. Streams the sale and the final contract to whoever listens.
+    pub fn settle(&self, contract_id: u64, profit: f64) {
+        let (account, poc) = {
+            let mut contracts = self.contracts.lock().unwrap();
+            let contract = contracts.get_mut(&contract_id).expect("known contract");
+            let buy_price: f64 = contract.poc["buy_price"].as_str().unwrap().parse().unwrap();
+            let sell_price = buy_price + profit;
+            contract.poc["is_sold"] = json!(1);
+            contract.poc["is_expired"] = json!(1);
+            contract.poc["status"] = json!(if profit > 0.0 { "won" } else { "lost" });
+            contract.poc["profit"] = json!(format!("{profit:.2}"));
+            contract.poc["sell_price"] = json!(format!("{sell_price:.2}"));
+            contract.poc["sell_time"] = json!(now());
+            (contract.account.clone(), contract.poc.clone())
+        };
+
+        let _ = self.push.send(Push::Transaction {
+            account,
+            message: json!({"msg_type": "transaction", "transaction": {
+                "action": "sell", "contract_id": contract_id, "amount": poc["sell_price"].as_str().unwrap().parse::<f64>().unwrap(),
+                "underlying_symbol": poc["underlying_symbol"],
+            }}),
+        });
+        let _ = self.push.send(Push::Contract {
+            contract_id,
+            message: json!({"msg_type": "proposal_open_contract", "proposal_open_contract": poc, "subscription": {"id": "poc"}}),
+        });
+    }
+
+    pub fn follower_contracts(&self) -> Vec<u64> {
+        let contracts = self.contracts.lock().unwrap();
+        let mut ids: Vec<u64> = contracts
+            .iter()
+            .filter(|(_, c)| c.account == FOLLOWER)
+            .map(|(id, _)| *id)
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    fn open_contract(&self, account: &str, fields: Value, buy_price: f64) -> u64 {
+        let contract_id = self.next_contract.fetch_add(1, Ordering::SeqCst);
+        let mut poc = json!({
+            "contract_id": contract_id,
+            "buy_price": format!("{buy_price:.2}"),
+            "is_sold": 0,
+            "is_expired": 0,
+            "status": "open",
+            "purchase_time": now(),
+            "date_start": now(),
+        });
+        for (key, value) in fields.as_object().unwrap() {
+            poc[key] = value.clone();
+        }
+        self.contracts.lock().unwrap().insert(
+            contract_id,
+            Contract {
+                account: account.into(),
+                poc,
+            },
+        );
+        contract_id
+    }
+
+    fn announce_buy(&self, account: &str, contract_id: u64) {
+        let poc = self.contracts.lock().unwrap()[&contract_id].poc.clone();
+        let price: f64 = poc["buy_price"].as_str().unwrap().parse().unwrap();
+        let _ = self.push.send(Push::Transaction {
+            account: account.into(),
+            message: json!({"msg_type": "transaction", "transaction": {
+                "action": "buy", "contract_id": contract_id, "amount": -price, "underlying_symbol": poc["underlying_symbol"],
+            }}),
+        });
+    }
+
+    fn rows(&self, account: &str, sold: bool) -> Vec<Value> {
+        let contracts = self.contracts.lock().unwrap();
+        let mut rows: Vec<Value> = contracts
+            .iter()
+            .filter(|(_, c)| c.account == account && (c.poc["is_sold"] == 1) == sold)
+            .map(|(id, c)| {
+                json!({
+                    "contract_id": id, "contract_type": c.poc["contract_type"], "underlying_symbol": c.poc["underlying_symbol"],
+                    "buy_price": c.poc["buy_price"], "sell_price": c.poc["sell_price"], "sell_time": c.poc["sell_time"],
+                    "purchase_time": c.poc["purchase_time"],
+                })
+            })
+            .collect();
+        rows.sort_by_key(|row| row["contract_id"].as_u64());
+        rows
+    }
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
 }
 
 pub async fn start() -> Arc<Mock> {
     deriv_copy_trader_lib::deriv::install_crypto_provider();
 
     let (drop_all, _) = broadcast::channel(4);
+    let (push, _) = broadcast::channel(64);
     let mock = Arc::new(Mock {
         otp_calls: AtomicUsize::new(0),
         sessions: AtomicUsize::new(0),
+        open_sockets: AtomicUsize::new(0),
+        offline: AtomicBool::new(false),
+        buys: AtomicUsize::new(0),
         received: Mutex::new(Vec::new()),
         rate_limited: AtomicBool::new(false),
         silent_pings: AtomicBool::new(false),
-        issued: Mutex::new(HashSet::new()),
+        buy_mode: Mutex::new(BuyMode::Normal),
+        proposal_error: Mutex::new(None),
+        issued: Mutex::new(HashMap::new()),
+        contracts: Mutex::new(HashMap::new()),
+        next_contract: AtomicU64::new(5000),
         drop_all,
+        push,
         addr: Mutex::new(String::new()),
     });
 
@@ -144,10 +316,17 @@ async fn otp(
     if let Some(denied) = check_auth(&mock, &headers) {
         return denied;
     }
+    if mock.offline.load(Ordering::SeqCst) {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "InternalServerError",
+            "offline",
+        );
+    }
 
     let n = mock.otp_calls.fetch_add(1, Ordering::SeqCst) + 1;
     let code = format!("otp-{n}");
-    mock.issued.lock().unwrap().insert(code.clone());
+    mock.issued.lock().unwrap().insert(code.clone(), id.clone());
     let kind = if id.starts_with('D') { "demo" } else { "real" };
 
     axum::Json(json!({"data": {"url": format!("ws://{}/trading/v1/options/ws/{kind}?otp={code}", mock.addr.lock().unwrap())}}))
@@ -156,52 +335,120 @@ async fn otp(
 
 async fn ws(
     State(mock): State<Arc<Mock>>,
-    Query(query): Query<std::collections::HashMap<String, String>>,
+    Query(query): Query<HashMap<String, String>>,
     upgrade: WebSocketUpgrade,
 ) -> Response {
     let otp = query.get("otp").cloned().unwrap_or_default();
 
     // Single use, as on Deriv.
-    if !mock.issued.lock().unwrap().remove(&otp) {
+    let Some(account) = mock.issued.lock().unwrap().remove(&otp) else {
         return StatusCode::UNAUTHORIZED.into_response();
-    }
+    };
 
     mock.sessions.fetch_add(1, Ordering::SeqCst);
-    upgrade.on_upgrade(move |socket| session(mock, socket))
+    upgrade.on_upgrade(move |socket| async move {
+        mock.open_sockets.fetch_add(1, Ordering::SeqCst);
+        session(mock.clone(), socket, account).await;
+        mock.open_sockets.fetch_sub(1, Ordering::SeqCst);
+    })
 }
 
-async fn session(mock: Arc<Mock>, mut socket: WebSocket) {
+async fn session(mock: Arc<Mock>, mut socket: WebSocket, account: String) {
     let mut drop_rx = mock.drop_all.subscribe();
+    let mut push_rx = mock.push.subscribe();
+    let mut transactions = false;
+    let mut watched: HashSet<u64> = HashSet::new();
+    let mut proposals: HashMap<String, Value> = HashMap::new();
 
     loop {
-        tokio::select! {
+        let outgoing = tokio::select! {
             _ = drop_rx.recv() => return,
+            push = push_rx.recv() => match push {
+                Ok(Push::Transaction { account: to, message }) if transactions && to == account => vec![message],
+                Ok(Push::Contract { contract_id, message }) if watched.contains(&contract_id) => vec![message],
+                _ => vec![],
+            },
             frame = socket.recv() => {
                 let Some(Ok(Message::Text(text))) = frame else { return };
                 let request: Value = serde_json::from_str(&text).unwrap();
                 mock.received.lock().unwrap().push(request.clone());
                 let id = request["req_id"].clone();
 
-                let reply = if request.get("balance").is_some() {
-                    Some(json!({"msg_type": "balance", "balance": {"balance": "100.50", "currency": "USD", "id": "sub-1"}, "subscription": {"id": "sub-1"}, "req_id": id}))
+                if request.get("balance").is_some() {
+                    vec![json!({"msg_type": "balance", "balance": {"balance": "100.50", "currency": "USD", "id": "sub-1"}, "subscription": {"id": "sub-1"}, "req_id": id})]
+                } else if request.get("transaction").is_some() {
+                    transactions = true;
+                    vec![json!({"msg_type": "transaction", "subscription": {"id": "tx"}, "req_id": id})]
                 } else if request.get("ping").is_some() {
-                    (!mock.silent_pings.load(Ordering::SeqCst)).then(|| json!({"msg_type": "ping", "ping": "pong", "req_id": id}))
+                    if mock.silent_pings.load(Ordering::SeqCst) { vec![] } else { vec![json!({"msg_type": "ping", "ping": "pong", "req_id": id})] }
                 } else if let Some(value) = request.get("echo") {
-                    Some(json!({"msg_type": "echo", "echo": value, "req_id": id}))
+                    vec![json!({"msg_type": "echo", "echo": value, "req_id": id})]
+                } else if request.get("fail").is_some() {
+                    vec![json!({"msg_type": "fail", "error": {"code": "InsufficientBalance", "message": "no money"}, "req_id": id})]
                 } else if let Some(ms) = request.get("slow").and_then(Value::as_u64) {
                     tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
-                    Some(json!({"msg_type": "slow", "slow": ms, "req_id": id}))
-                } else if request.get("fail").is_some() {
-                    Some(json!({"msg_type": "fail", "error": {"code": "InsufficientBalance", "message": "no money"}, "req_id": id}))
+                    vec![json!({"msg_type": "slow", "slow": ms, "req_id": id})]
+                } else if request.get("proposal_open_contract").is_some() {
+                    let contract_id = request["contract_id"].as_u64().unwrap_or_default();
+                    match mock.contracts.lock().unwrap().get(&contract_id) {
+                        Some(contract) if contract.account == account => {
+                            if request["subscribe"] == 1 {
+                                watched.insert(contract_id);
+                            }
+                            vec![json!({"msg_type": "proposal_open_contract", "proposal_open_contract": contract.poc, "req_id": id})]
+                        }
+                        _ => vec![json!({"msg_type": "proposal_open_contract", "error": {"code": "ContractNotFound", "message": "no such contract"}, "req_id": id})],
+                    }
+                } else if request.get("proposal").is_some() {
+                    match *mock.proposal_error.lock().unwrap() {
+                        Some(code) => vec![json!({"msg_type": "proposal", "error": {"code": code, "message": "proposal refused"}, "req_id": id})],
+                        None => {
+                            let proposal_id = format!("prop-{}", proposals.len() + 1);
+                            proposals.insert(proposal_id.clone(), request.clone());
+                            vec![json!({"msg_type": "proposal", "proposal": {"id": proposal_id, "ask_price": request["amount"]}, "req_id": id})]
+                        }
+                    }
+                } else if let Some(proposal_id) = request.get("buy").and_then(Value::as_str) {
+                    let Some(proposal) = proposals.remove(proposal_id) else {
+                        let reply = json!({"msg_type": "buy", "error": {"code": "InvalidContractProposal", "message": "unknown proposal"}, "req_id": id});
+                        let _ = socket.send(Message::Text(reply.to_string().into())).await;
+                        continue;
+                    };
+                    let mode = mock.buy_mode.lock().unwrap().clone();
+                    if let BuyMode::Reject(code) = mode {
+                        vec![json!({"msg_type": "buy", "error": {"code": code, "message": "buy refused"}, "req_id": id})]
+                    } else {
+                        mock.buys.fetch_add(1, Ordering::SeqCst);
+                        let price = request["price"].as_f64().unwrap();
+                        let fields = json!({
+                            "contract_type": proposal["contract_type"], "underlying_symbol": proposal["underlying_symbol"],
+                            "currency": proposal["currency"],
+                        });
+                        let contract_id = mock.open_contract(&account, fields, price);
+                        if mode == BuyMode::DropBeforeReply {
+                            return;
+                        }
+                        mock.announce_buy(&account, contract_id);
+                        vec![json!({"msg_type": "buy", "buy": {"contract_id": contract_id, "buy_price": price, "transaction_id": contract_id + 1}, "req_id": id})]
+                    }
+                } else if request.get("portfolio").is_some() {
+                    vec![json!({"msg_type": "portfolio", "portfolio": {"contracts": mock.rows(&account, false)}, "req_id": id})]
+                } else if request.get("profit_table").is_some() {
+                    let rows = mock.rows(&account, true);
+                    vec![json!({"msg_type": "profit_table", "profit_table": {"count": rows.len(), "transactions": rows}, "req_id": id})]
                 } else {
-                    None // e.g. {"hang": 1}: never answered
-                };
-
-                if let Some(reply) = reply
-                    && socket.send(Message::Text(reply.to_string().into())).await.is_err()
-                {
-                    return;
+                    vec![] // e.g. {"hang": 1}: never answered
                 }
+            }
+        };
+
+        for message in outgoing {
+            if socket
+                .send(Message::Text(message.to_string().into()))
+                .await
+                .is_err()
+            {
+                return;
             }
         }
     }
