@@ -24,9 +24,14 @@ export async function toggleSession() {
     return;
   }
 
-  form.starting = true;
   form.error = null;
-  form.fieldErrors = [];
+  form.fieldErrors = missingNumbers(form.settings);
+  if (form.fieldErrors.length) {
+    form.error = "Fix the highlighted settings to start.";
+    return;
+  }
+
+  form.starting = true;
   try {
     await commands.startSession($state.snapshot(form.settings));
   } catch (e) {
@@ -36,6 +41,22 @@ export async function toggleSession() {
   } finally {
     form.starting = false;
   }
+}
+
+/** Required numbers left empty: the backend cannot even receive a missing number, so report them here. */
+function missingNumbers(settings: SessionSettings): FieldError[] {
+  const stake = settings.stake;
+  const required: [string, unknown][] = [
+    ["stake.stake", stake.stake],
+    ["stake.maxStake", stake.maxStake],
+    ["stake.multiplier", stake.multiplier],
+    ["stake.martingaleAfter", stake.martingaleAfter],
+    ["stake.maxMartingale", stake.maxMartingale],
+    ["stake.maxCompound", stake.maxCompound],
+  ];
+  return required
+    .filter(([, value]) => typeof value !== "number" || !Number.isFinite(value))
+    .map(([field]) => ({ field, message: "Enter a number." }));
 }
 
 /** Empty number inputs mean "off". */
