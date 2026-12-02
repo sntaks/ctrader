@@ -72,7 +72,7 @@ Never-duplicate rules (decided):
 Known differences from Laravel (M3):
 - A follower buy that fails after a match still leaves the log cleared, because the brief says to clear on match. Laravel moved its offset only after a successful buy.
 - The `RF` filter group covers `CALL`/`PUT` only, not `CALLE`/`PUTE`, the same as Laravel.
-- Wait-for-loss is checked only after the pattern matches. A setting the pattern can never satisfy is rejected at Start.
+- **Wait-for-loss was dropped** (2026-12-03, user decision). With a mandatory pattern, the losing streak at copy time is set by the pattern itself. Use an all-zero pattern (e.g. `000`) to require losses in a row.
 - Once the stop-loss budget left is below the 0.35 minimum stake, the session stops instead of staying armed forever.
 
 ### Shutdown
@@ -144,7 +144,6 @@ Models: main model (Opus) for the client/engine design and the reconcile logic. 
 - **Q5.** Port all extras:
   - martingale and compound, with safe mode;
   - follow master stake;
-  - wait-for-loss, with "only once";
   - market/trade-type filter;
   - take-profit and stop-loss, including the stop-loss budget fit;
   - the brief's X wins, Y losses and Z trades limits.

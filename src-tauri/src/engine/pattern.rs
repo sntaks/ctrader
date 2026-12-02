@@ -49,15 +49,6 @@ impl Pattern {
         self.0.is_empty()
     }
 
-    /// Losses at the end of the pattern.
-    pub fn trailing_losses(&self) -> usize {
-        self.0.iter().rev().take_while(|&&win| !win).count()
-    }
-
-    pub fn has_win(&self) -> bool {
-        self.0.contains(&true)
-    }
-
     /// The log ends with the whole pattern.
     pub fn matches(&self, log: &MasterLog) -> bool {
         log.0.ends_with(&self.0)
@@ -101,11 +92,6 @@ impl MasterLog {
 
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
-    }
-
-    /// Losses at the end of the log.
-    pub fn trailing_losses(&self) -> usize {
-        self.0.iter().rev().take_while(|&&win| !win).count()
     }
 }
 
@@ -177,13 +163,6 @@ mod tests {
         assert_eq!(pattern.progress(&log("01101")), 4);
         // 111 → the best prefix ending the log is "11", not a restart.
         assert_eq!(pattern.progress(&log("111")), 2);
-    }
-
-    #[test]
-    fn counts_trailing_losses() {
-        assert_eq!(log("1100").trailing_losses(), 2);
-        assert_eq!(log("1").trailing_losses(), 0);
-        assert_eq!(log("").trailing_losses(), 0);
     }
 
     #[test]

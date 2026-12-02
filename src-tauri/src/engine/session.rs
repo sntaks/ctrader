@@ -32,10 +32,6 @@ pub struct SessionSettings {
     pub pattern: String,
     pub stake: StakeSettings,
     pub filter: TradeFilter,
-    /// Also require this many master losses in a row before copying; 0 = off.
-    pub wait_for_loss: u32,
-    /// Apply `wait_for_loss` only to the first copy of the session.
-    pub wait_for_loss_once: bool,
     pub limits: Limits,
 }
 
@@ -45,8 +41,6 @@ impl Default for SessionSettings {
             pattern: "1".into(),
             stake: StakeSettings::default(),
             filter: TradeFilter::default(),
-            wait_for_loss: 0,
-            wait_for_loss_once: false,
             limits: Limits::default(),
         }
     }
@@ -107,11 +101,6 @@ impl SessionSettings {
             "stake.maxCompound",
             "At most 50.".into(),
         );
-        check(
-            self.wait_for_loss <= 50,
-            "waitForLoss",
-            "At most 50.".into(),
-        );
 
         let l = &self.limits;
         for (field, value) in [
@@ -134,22 +123,6 @@ impl SessionSettings {
                 field,
                 "Above 0, or leave empty.".into(),
             );
-        }
-
-        // A copy only happens once the log ends with the pattern, so the master's losing streak at that
-        // moment is the pattern's own trailing losses (unless the pattern is all losses).
-        if let Ok(pattern) = &pattern
-            && pattern.has_win()
-            && self.wait_for_loss as usize > pattern.trailing_losses()
-        {
-            errors.push(FieldError {
-                field: "waitForLoss".into(),
-                message: format!(
-                    "This pattern ends with {} loss(es), so waiting for {} can never be met.",
-                    pattern.trailing_losses(),
-                    self.wait_for_loss
-                ),
-            });
         }
 
         match pattern {
@@ -211,7 +184,6 @@ pub enum SkipReason {
     NotArmed,
     NoMatch,
     Filtered,
-    WaitingForLosses,
     StopLossBudgetSpent,
 }
 
@@ -246,11 +218,8 @@ pub struct Session {
     phase: Phase,
     /// Outcomes since the last match: what the pattern is matched against.
     log: MasterLog,
-    /// Outcomes since the session started, never cleared: what `wait_for_loss` counts.
-    history: MasterLog,
     stats: Stats,
     streak: Streak,
-    wait_for_loss_used: bool,
     stop_requested: bool,
 }
 
@@ -263,10 +232,8 @@ impl Session {
             pattern,
             phase: Phase::Armed,
             log: MasterLog::default(),
-            history: MasterLog::default(),
             stats: Stats::default(),
             streak: Streak::default(),
-            wait_for_loss_used: false,
             stop_requested: false,
         })
     }
@@ -297,7 +264,6 @@ impl Session {
             return;
         }
         self.log.push(win);
-        self.history.push(win);
     }
 
     /// Whether a master buy right now could become a copy: worth fetching its contract details.
@@ -321,12 +287,6 @@ impl Session {
             return CopyDecision::Skip(SkipReason::Filtered);
         }
 
-        let waits = self.settings.wait_for_loss > 0
-            && !(self.settings.wait_for_loss_once && self.wait_for_loss_used);
-        if waits && self.history.trailing_losses() < self.settings.wait_for_loss as usize {
-            return CopyDecision::Skip(SkipReason::WaitingForLosses);
-        }
-
         let stake = self
             .settings
             .stake
@@ -337,9 +297,6 @@ impl Session {
             return CopyDecision::Skip(SkipReason::StopLossBudgetSpent);
         };
 
-        if waits {
-            self.wait_for_loss_used = true;
-        }
         let order = MatchOrder {
             match_id: match_id.clone(),
             log_snapshot: self.log.to_string(),
@@ -691,69 +648,6 @@ mod tests {
             session.on_master_contract(contract("R_10", "DIGITODD"), "m".into()),
             CopyDecision::Place(_)
         ));
-    }
-
-    #[test]
-    fn wait_for_loss_that_a_pattern_can_never_meet_is_rejected() {
-        let fields = |pattern: &str, wait: u32| -> Vec<String> {
-            match Session::start(SessionSettings {
-                wait_for_loss: wait,
-                ..settings(pattern)
-            }) {
-                Ok(_) => vec![],
-                Err(errors) => errors.into_iter().map(|e| e.field).collect(),
-            }
-        };
-
-        assert_eq!(fields("101", 1), ["waitForLoss"], "ends in a win");
-        assert_eq!(
-            fields("100", 3),
-            ["waitForLoss"],
-            "only two trailing losses"
-        );
-        assert!(fields("100", 2).is_empty());
-        assert!(
-            fields("00", 5).is_empty(),
-            "an all-loss pattern can count earlier losses"
-        );
-    }
-
-    #[test]
-    fn wait_for_loss_counts_master_losses_before_the_last_match() {
-        let mut session = Session::start(SessionSettings {
-            wait_for_loss: 3,
-            ..settings("0")
-        })
-        .unwrap();
-        feed(&mut session, "10");
-        assert_eq!(skip(&mut session), SkipReason::WaitingForLosses);
-        feed(&mut session, "00");
-        place(&mut session, "a");
-    }
-
-    #[test]
-    fn wait_for_loss_once_applies_to_the_first_copy_only() {
-        let settings_with = |once| SessionSettings {
-            wait_for_loss: 2,
-            wait_for_loss_once: once,
-            ..settings("0")
-        };
-
-        for (once, second_copy_placed) in [(true, true), (false, false)] {
-            let mut session = Session::start(settings_with(once)).unwrap();
-            feed(&mut session, "0");
-            assert_eq!(skip(&mut session), SkipReason::WaitingForLosses);
-            feed(&mut session, "0");
-            complete(&mut session, "a", 1.0);
-
-            feed(&mut session, "10");
-            let decision = session.on_master_contract(contract("R_50", "DIGITEVEN"), "b".into());
-            assert_eq!(
-                matches!(decision, CopyDecision::Place(_)),
-                second_copy_placed,
-                "once = {once}"
-            );
-        }
     }
 
     #[test]
