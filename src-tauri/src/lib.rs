@@ -1,15 +1,37 @@
 mod commands;
+mod connections;
+pub mod deriv;
+mod events;
 mod logging;
+pub mod role;
+pub mod store;
+
+use std::sync::Arc;
 
 use tauri::Manager;
-use tauri_specta::{Builder, collect_commands};
+use tauri_specta::{Builder, collect_commands, collect_events};
+
+use connections::Connections;
+use deriv::{DerivConfig, RestClient};
+use store::secrets::KeyringStore;
 
 pub fn specta_builder() -> Builder<tauri::Wry> {
-    Builder::<tauri::Wry>::new().commands(collect_commands![commands::app_info])
+    Builder::<tauri::Wry>::new()
+        .commands(collect_commands![
+            commands::app_info,
+            commands::connections,
+            commands::save_token,
+            commands::clear_token,
+            commands::list_accounts,
+            commands::select_account,
+        ])
+        .events(collect_events![events::ConnectionChanged])
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    deriv::install_crypto_provider();
+
     let builder = specta_builder();
 
     #[cfg(debug_assertions)]
@@ -34,6 +56,21 @@ pub fn run() {
             let log_dir = app.path().app_log_dir()?;
             app.manage(logging::init(&log_dir)?);
             builder.mount_events(app);
+
+            let config = DerivConfig::production();
+            if config.app_id.is_none() {
+                tracing::error!("built without DERIV_APP_ID; Deriv will reject every request");
+            }
+            app.manage(Connections::new(
+                RestClient::new(config),
+                Arc::new(KeyringStore),
+            ));
+
+            let handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                handle.state::<Connections>().restore(&handle).await;
+            });
+
             tracing::info!(version = env!("CARGO_PKG_VERSION"), "app started");
             Ok(())
         })

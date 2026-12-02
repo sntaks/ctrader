@@ -13,6 +13,6 @@ npm run tauri dev
 - Frontend check: `npm run check`
 - Release bundles: `npm run tauri build`
 
-Linux needs `libwebkit2gtk-4.1-dev` and `libsecret-1-dev`.
+Linux needs `libwebkit2gtk-4.1-dev`. Tokens are kept in the OS keychain (Secret Service on Linux, Credential Manager on Windows).
 
-Build-time env: `DERIV_APP_ID` (the Deriv PAT app ID).
+Build-time env: `DERIV_APP_ID` (the Deriv PAT app ID). For local runs: `DERIV_APP_ID=<id> npm run tauri dev`.

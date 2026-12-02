@@ -2,13 +2,108 @@
 
 import { invoke as __TAURI_INVOKE } from "@tauri-apps/api/core";
 import type { InvokeOptions } from "@tauri-apps/api/core";
+import * as __TAURI_EVENT from "@tauri-apps/api/event";
 
 /** Commands */
 export const commands = {
 	appInfo: (options?: InvokeOptions) => __TAURI_INVOKE<AppInfo>("app_info", undefined, options),
+	connections: (options?: InvokeOptions) => __TAURI_INVOKE<ConnectionState_Serialize[]>("connections", undefined, options),
+	saveToken: (role: Role, token: string, options?: InvokeOptions) => __TAURI_INVOKE<AccountInfo_Serialize[]>("save_token", { role, token }, options),
+	clearToken: (role: Role, options?: InvokeOptions) => __TAURI_INVOKE<null>("clear_token", { role }, options),
+	listAccounts: (role: Role, options?: InvokeOptions) => __TAURI_INVOKE<AccountInfo_Serialize[]>("list_accounts", { role }, options),
+	selectAccount: (role: Role, accountId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("select_account", { role, accountId }, options),
+};
+
+/** Events */
+export const events = {
+	connectionChanged: makeEvent<ConnectionChanged_Serialize, ConnectionChanged_Deserialize>("connection-changed"),
 };
 
 /* Types */
+export type AccountInfo = AccountInfo_Serialize | AccountInfo_Deserialize;
+
+export type AccountInfo_Deserialize = {
+	accountId: string,
+	currency?: string | null,
+	balance?: number | null,
+	isDemo?: boolean | null,
+};
+
+export type AccountInfo_Serialize = {
+	accountId: string,
+	currency: string | null,
+	balance: number | null,
+	isDemo: boolean | null,
+};
+
 export type AppInfo = {
 	version: string,
 };
+
+export type ConnectionChanged = ConnectionChanged_Serialize | ConnectionChanged_Deserialize;
+
+export type ConnectionChanged_Deserialize = ConnectionState_Deserialize;
+
+export type ConnectionChanged_Serialize = ConnectionState_Serialize;
+
+/**  Everything the top bar shows for one role. */
+export type ConnectionState = ConnectionState_Serialize | ConnectionState_Deserialize;
+
+/**  Everything the top bar shows for one role. */
+export type ConnectionState_Deserialize = {
+	role: Role,
+	status: ConnectionStatus,
+	maskedToken?: string | null,
+	accountId?: string | null,
+	isDemo?: boolean | null,
+	currency?: string | null,
+	balance?: number | null,
+	message?: string | null,
+};
+
+/**  Everything the top bar shows for one role. */
+export type ConnectionState_Serialize = {
+	role: Role,
+	status: ConnectionStatus,
+	maskedToken: string | null,
+	accountId: string | null,
+	isDemo: boolean | null,
+	currency: string | null,
+	balance: number | null,
+	message: string | null,
+};
+
+export type ConnectionStatus = "noToken" | "noAccount" | "connecting" | "connected" | "reconnecting" | "failed";
+
+export type Role = "master" | "follower";
+
+export type UiError = {
+	code: string,
+	message: string,
+};
+
+/* Tauri Specta runtime */
+type EventEmit<T> = [T] extends [null] ? () => Promise<void> : (payload: T) => Promise<void>;
+
+type EventEmitTo<T> = [T] extends [null] ? (target: __TAURI_EVENT.EventTarget | string) => Promise<void> : (target: __TAURI_EVENT.EventTarget | string, payload: T) => Promise<void>;
+
+function makeEvent<TListen, TEmit = TListen>(name: string, serialize?: (payload: TEmit) => unknown, deserialize?: (payload: any) => TListen) {
+    const mapEvent = (cb: __TAURI_EVENT.EventCallback<TListen>) => (event: __TAURI_EVENT.Event<any>) => cb({ ...event, payload: deserialize ? deserialize(event.payload) : event.payload });
+    const mapPayload = (payload: TEmit) => serialize ? serialize(payload) : payload;
+
+    const base = {
+        listen: (cb: __TAURI_EVENT.EventCallback<TListen>) => __TAURI_EVENT.listen(name, mapEvent(cb)),
+        once: (cb: __TAURI_EVENT.EventCallback<TListen>) => __TAURI_EVENT.once(name, mapEvent(cb)),
+        emit: ((payload: TEmit) => __TAURI_EVENT.emit(name, mapPayload(payload)) as unknown) as EventEmit<TEmit>,
+        emitTo: ((to: __TAURI_EVENT.EventTarget | string, payload: TEmit) => __TAURI_EVENT.emitTo(to, name, mapPayload(payload)) as unknown) as EventEmitTo<TEmit>
+    };
+
+    const fn = (target: import("@tauri-apps/api/webview").Webview | import("@tauri-apps/api/window").Window) => ({
+        listen: (cb: __TAURI_EVENT.EventCallback<TListen>) => target.listen(name, mapEvent(cb)),
+        once: (cb: __TAURI_EVENT.EventCallback<TListen>) => target.once(name, mapEvent(cb)),
+        emit: ((payload: TEmit) => target.emit(name, mapPayload(payload)) as unknown) as EventEmit<TEmit>,
+        emitTo: ((to: __TAURI_EVENT.EventTarget | string, payload: TEmit) => target.emitTo(to, name, mapPayload(payload)) as unknown) as EventEmitTo<TEmit>
+    });
+
+    return Object.assign(fn, base);
+}
