@@ -1,10 +1,13 @@
 <script lang="ts">
   import { commands, type AccountInfo, type Role } from "../lib/bindings";
   import { connections, errorMessage, formatMoney } from "../lib/connections.svelte";
+  import { engine } from "../lib/engine.svelte";
 
   let { role }: { role: Role } = $props();
 
   const conn = $derived(connections[role]);
+  const locked = $derived(engine.snapshot.running);
+  const title = $derived(role === "master" ? "Master" : "Follower");
   let token = $state("");
   let accounts = $state<AccountInfo[]>([]);
   let busy = $state(false);
@@ -49,29 +52,30 @@
   });
 </script>
 
-<section class="space-y-2">
-  <h3 class="text-xs font-semibold uppercase tracking-wide text-zinc-500">{role} token</h3>
+<div class="space-y-2">
+  <div class="flex items-baseline justify-between">
+    <span class="text-sm">{title} token</span>
+    {#if conn.maskedToken}
+      <span class="flex items-center gap-2 text-xs text-muted">
+        {conn.maskedToken}
+        <button class="text-muted hover:text-loss disabled:opacity-50" onclick={clear} disabled={busy || locked}>Remove</button>
+      </span>
+    {/if}
+  </div>
 
   {#if conn.maskedToken}
-    <div class="flex items-center justify-between rounded-md bg-zinc-100 px-3 py-2 text-sm dark:bg-zinc-900">
-      <span class="font-mono">{conn.maskedToken}</span>
-      <button class="text-xs text-zinc-500 hover:text-red-500 disabled:opacity-50" onclick={clear} disabled={busy}>
-        Remove
-      </button>
-    </div>
-
     <select
-      class="w-full rounded-md border border-zinc-300 bg-white px-2 py-1.5 text-sm dark:border-zinc-700 dark:bg-zinc-900"
+      class="field"
+      aria-label="{title} account"
       value={conn.accountId ?? ""}
       onchange={(e) => select(e.currentTarget.value)}
-      disabled={busy || accounts.length === 0}
+      disabled={busy || locked || accounts.length === 0}
     >
-      <option value="" disabled>Choose an account…</option>
+      <option value="" disabled>Choose an account</option>
       {#each accounts as account (account.accountId)}
         <option value={account.accountId}>
-          {account.accountId}
-          {account.isDemo == null ? "" : account.isDemo ? "· Demo" : "· Real"}
-          · {formatMoney(account.balance, account.currency)}
+          {account.isDemo == null ? "" : account.isDemo ? "Demo" : "Real"}
+          {account.accountId} – {formatMoney(account.balance, account.currency)}
         </option>
       {/each}
     </select>
@@ -82,19 +86,16 @@
         autocomplete="off"
         spellcheck="false"
         placeholder="Paste API token"
-        class="min-w-0 flex-1 rounded-md border border-zinc-300 bg-white px-2 py-1.5 text-sm dark:border-zinc-700 dark:bg-zinc-900"
+        aria-label="{title} API token"
+        class="field min-w-0 flex-1"
         bind:value={token}
+        disabled={locked}
       />
-      <button
-        class="rounded-md bg-zinc-900 px-3 text-sm text-white disabled:opacity-50 dark:bg-zinc-100 dark:text-zinc-900"
-        disabled={busy || token.trim() === ""}
-      >
-        {busy ? "Checking…" : "Save"}
-      </button>
+      <button class="btn" disabled={busy || locked || token.trim() === ""}>{busy ? "Checking…" : "Save"}</button>
     </form>
   {/if}
 
   {#if error ?? (conn.status === "failed" ? conn.message : null)}
-    <p class="text-xs text-red-500">{error ?? conn.message}</p>
+    <p class="error">{error ?? conn.message}</p>
   {/if}
-</section>
+</div>

@@ -33,8 +33,13 @@ export async function watchEngine() {
 export const phaseLabel: Record<EngineSnapshot["phase"], string> = {
   idle: "Not running",
   armed: "Watching the master",
-  buySent: "Buying…",
-  buyUnknown: "Checking an unconfirmed buy…",
+  buySent: "Buying the copy",
+  buyUnknown: "Checking an unconfirmed buy",
   open: "Follower trade open",
   stopped: "Stopped",
 };
+
+/** A follower trade is in flight: stopping or closing has to wait for it. */
+export function tradeInFlight(snapshot: EngineSnapshot) {
+  return snapshot.phase === "open" || snapshot.phase === "buySent" || snapshot.phase === "buyUnknown";
+}

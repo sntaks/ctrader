@@ -11,9 +11,9 @@ pub mod store;
 use std::sync::Arc;
 
 use tauri::Manager;
-use tauri_specta::{Builder, collect_commands, collect_events};
+use tauri_specta::{Builder, Event, collect_commands, collect_events};
 
-use bridge::{MatchHistory, TauriSink};
+use bridge::{MatchHistory, QuitFlags, TauriSink};
 use connections::Connections;
 use deriv::limiter::{RateLimiter, TRADE_BUCKET_PER_MINUTE};
 use deriv::{DerivConfig, RestClient};
@@ -34,11 +34,15 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
             commands::stop_session,
             commands::engine_state,
             commands::match_history,
+            commands::active_symbols,
+            commands::quit_now,
+            commands::stop_and_quit,
         ])
         .events(collect_events![
             events::ConnectionChanged,
             events::EngineChanged,
             events::MatchChanged,
+            events::CloseBlocked,
         ])
 }
 
@@ -66,6 +70,19 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_store::Builder::new().build())
         .invoke_handler(builder.invoke_handler())
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                let running = window.state::<EngineHandle>().is_running();
+                let allowed = window
+                    .state::<Arc<QuitFlags>>()
+                    .allow_close
+                    .load(std::sync::atomic::Ordering::SeqCst);
+                if running && !allowed {
+                    api.prevent_close();
+                    let _ = events::CloseBlocked.emit(window.app_handle());
+                }
+            }
+        })
         .setup(move |app| {
             let log_dir = app.path().app_log_dir()?;
             app.manage(logging::init(&log_dir)?);
@@ -76,9 +93,11 @@ pub fn run() {
                 tracing::error!("built without DERIV_APP_ID; Deriv will reject every request");
             }
             let history = MatchHistory::default();
+            let quit = Arc::new(QuitFlags::default());
             let sink = TauriSink {
                 app: app.handle().clone(),
                 history: history.clone(),
+                quit: quit.clone(),
             };
             let limiter = Arc::new(RateLimiter::new(TRADE_BUCKET_PER_MINUTE));
             let engine = {
@@ -87,6 +106,7 @@ pub fn run() {
             };
 
             app.manage(history);
+            app.manage(quit);
             app.manage(engine.clone());
             app.manage(Connections::new(
                 RestClient::new(config),

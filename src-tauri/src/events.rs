@@ -52,3 +52,7 @@ pub struct EngineChanged(pub EngineSnapshot);
 
 #[derive(Debug, Clone, Serialize, Type, tauri_specta::Event)]
 pub struct MatchChanged(pub MatchRecord);
+
+/// The window was asked to close while a session runs; the UI asks what to do.
+#[derive(Debug, Clone, Serialize, Type, tauri_specta::Event)]
+pub struct CloseBlocked;

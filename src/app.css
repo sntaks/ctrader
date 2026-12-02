@@ -2,12 +2,88 @@
 
 @custom-variant dark (&:where(.dark, .dark *));
 
+/* Light */
+:root {
+  --c-base: #f3f5f8;
+  --c-raised: #ffffff;
+  --c-line: #d7dee7;
+  --c-text: #17202b;
+  --c-muted: #5a6878;
+  --c-win: #1f8a63;
+  --c-loss: #c8463a;
+  --c-match: #b7860f;
+  color-scheme: light;
+}
+
+/* Dark (default) */
+.dark {
+  --c-base: #121a24;
+  --c-raised: #1a2532;
+  --c-line: #2a3747;
+  --c-text: #e6edf3;
+  --c-muted: #8b9bae;
+  --c-win: #2fa67a;
+  --c-loss: #d9574a;
+  --c-match: #e3b341;
+  color-scheme: dark;
+}
+
+@theme inline {
+  --font-sans: "IBM Plex Sans", ui-sans-serif, system-ui, sans-serif;
+  --color-canvas: var(--c-base);
+  --color-raised: var(--c-raised);
+  --color-line: var(--c-line);
+  --color-ink: var(--c-text);
+  --color-muted: var(--c-muted);
+  --color-win: var(--c-win);
+  --color-loss: var(--c-loss);
+  --color-match: var(--c-match);
+}
+
 html,
-body {
+body,
+#app {
   height: 100%;
 }
 
 body {
-  @apply bg-zinc-50 text-zinc-900 antialiased dark:bg-zinc-950 dark:text-zinc-100;
-  font-family: ui-sans-serif, system-ui, sans-serif;
+  overflow: hidden;
+}
+
+input[type="checkbox"] {
+  accent-color: var(--c-win);
+}
+
+body {
+  @apply bg-canvas font-sans text-[14px] leading-normal text-ink antialiased;
+  font-variant-numeric: tabular-nums;
+}
+
+:focus-visible {
+  outline: 2px solid var(--c-match);
+  outline-offset: 2px;
+}
+
+@layer components {
+  .field {
+    @apply w-full rounded-md border border-line bg-raised px-2.5 py-1.5 text-ink placeholder:text-muted disabled:opacity-60;
+  }
+  .btn {
+    @apply rounded-md border border-line px-3 py-1.5 text-sm font-medium hover:border-muted disabled:opacity-50;
+  }
+  .hint {
+    @apply text-xs text-muted;
+  }
+  .error {
+    @apply text-xs text-loss;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
 }

@@ -17,10 +17,17 @@ export const commands = {
 	stopSession: (options?: InvokeOptions) => __TAURI_INVOKE<void>("stop_session", undefined, options),
 	engineState: (options?: InvokeOptions) => __TAURI_INVOKE<EngineSnapshot_Serialize | null>("engine_state", undefined, options),
 	matchHistory: (options?: InvokeOptions) => __TAURI_INVOKE<MatchRecord_Serialize[]>("match_history", undefined, options),
+	/**  Symbols Deriv offers right now (for the market filter), by market then name. */
+	activeSymbols: (options?: InvokeOptions) => __TAURI_INVOKE<SymbolInfo[]>("active_symbols", undefined, options),
+	/**  Close now, whatever is running. An open contract still settles on Deriv. */
+	quitNow: (options?: InvokeOptions) => __TAURI_INVOKE<void>("quit_now", undefined, options),
+	/**  Stop the session and close once the open trade (if any) has settled. */
+	stopAndQuit: (options?: InvokeOptions) => __TAURI_INVOKE<void>("stop_and_quit", undefined, options),
 };
 
 /** Events */
 export const events = {
+	closeBlocked: makeEvent<CloseBlocked, CloseBlocked>("close-blocked"),
 	connectionChanged: makeEvent<ConnectionChanged_Serialize, ConnectionChanged_Deserialize>("connection-changed"),
 	engineChanged: makeEvent<EngineChanged_Serialize, EngineChanged_Deserialize>("engine-changed"),
 	matchChanged: makeEvent<MatchChanged_Serialize, MatchChanged_Deserialize>("match-changed"),
@@ -46,6 +53,9 @@ export type AccountInfo_Serialize = {
 export type AppInfo = {
 	version: string,
 };
+
+/**  The window was asked to close while a session runs; the UI asks what to do. */
+export type CloseBlocked = null;
 
 export type ConnectionChanged = ConnectionChanged_Serialize | ConnectionChanged_Deserialize;
 
@@ -233,6 +243,14 @@ export type Stats = {
 export type StopReason = "user" | "maxWins" | "maxLosses" | "maxTrades" | "takeProfit" | "stopLoss" | "maxMartingale" | 
 /**  A connection was lost for good (e.g. the token was revoked). */
 "connectionLost";
+
+export type SymbolInfo = {
+	symbol: string,
+	name: string,
+	market: string,
+	submarket: string,
+	open: boolean,
+};
 
 export type TradeFilter = {
 	/**  Deriv `underlying_symbol`s, e.g. `R_10`, `1HZ100V`, `frxEURUSD`. */

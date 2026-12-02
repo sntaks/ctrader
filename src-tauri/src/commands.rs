@@ -2,7 +2,12 @@ use serde::Serialize;
 use specta::Type;
 use tauri::{AppHandle, State};
 
-use crate::bridge::MatchHistory;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+use serde_json::{Value, json};
+
+use crate::bridge::{MatchHistory, QuitFlags};
 use crate::connections::Connections;
 use crate::deriv::{Account, DerivError};
 use crate::engine::runner::{EngineHandle, EngineSnapshot, MatchRecord, StartError};
@@ -209,4 +214,78 @@ pub async fn engine_state(
 #[specta::specta]
 pub fn match_history(history: State<'_, MatchHistory>) -> Vec<MatchRecord> {
     history.list()
+}
+
+#[derive(Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct SymbolInfo {
+    pub symbol: String,
+    pub name: String,
+    pub market: String,
+    pub submarket: String,
+    pub open: bool,
+}
+
+/// Symbols Deriv offers right now (for the market filter), by market then name.
+#[tauri::command]
+#[specta::specta]
+pub async fn active_symbols(
+    connections: State<'_, Connections>,
+) -> Result<Vec<SymbolInfo>, UiError> {
+    let client = connections
+        .client(Role::Master)
+        .or_else(|| connections.client(Role::Follower))
+        .ok_or_else(|| {
+            UiError::new(
+                "NotConnected",
+                "Connect an account to load the symbol list.",
+            )
+        })?;
+
+    let response = client.request(json!({"active_symbols": "brief"})).await?;
+    let text = |row: &Value, key: &str| row[key].as_str().unwrap_or_default().to_string();
+    let flag =
+        |row: &Value, key: &str| row[key].as_i64() == Some(1) || row[key].as_bool() == Some(true);
+
+    let mut symbols: Vec<SymbolInfo> = response["active_symbols"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .filter(|row| !flag(row, "is_trading_suspended"))
+        .map(|row| SymbolInfo {
+            symbol: text(row, "underlying_symbol"),
+            name: text(row, "underlying_symbol_name"),
+            market: text(row, "market"),
+            submarket: text(row, "submarket"),
+            open: flag(row, "exchange_is_open"),
+        })
+        .filter(|s| !s.symbol.is_empty())
+        .collect();
+    symbols.sort_by(|a, b| (&a.market, &a.name).cmp(&(&b.market, &b.name)));
+
+    Ok(symbols)
+}
+
+/// Close now, whatever is running. An open contract still settles on Deriv.
+#[tauri::command]
+#[specta::specta]
+pub fn quit_now(app: AppHandle, quit: State<'_, Arc<QuitFlags>>) {
+    quit.allow_close.store(true, Ordering::SeqCst);
+    app.exit(0);
+}
+
+/// Stop the session and close once the open trade (if any) has settled.
+#[tauri::command]
+#[specta::specta]
+pub fn stop_and_quit(
+    app: AppHandle,
+    engine: State<'_, EngineHandle>,
+    quit: State<'_, Arc<QuitFlags>>,
+) {
+    quit.quit_when_idle.store(true, Ordering::SeqCst);
+    engine.stop();
+    if !engine.is_running() {
+        app.exit(0);
+    }
 }

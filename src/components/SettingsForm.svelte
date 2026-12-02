@@ -1,0 +1,159 @@
+<script lang="ts">
+  import type { TradeTypeGroup } from "../lib/bindings";
+  import { engine } from "../lib/engine.svelte";
+  import { fieldError, form, optionalNumber } from "../lib/settings.svelte";
+  import Group from "./Group.svelte";
+  import SymbolPicker from "./SymbolPicker.svelte";
+  import TokenPanel from "./TokenPanel.svelte";
+
+  const running = $derived(engine.snapshot.running);
+  const s = $derived(form.settings);
+
+  const tradeTypes: [TradeTypeGroup, string][] = [
+    ["RF", "Rise/Fall"],
+    ["DM", "Digit matches"],
+    ["DD", "Digit differs"],
+    ["OE", "Digit odd/even"],
+    ["UO", "Digit over/under"],
+    ["TNT", "Touch/No touch"],
+  ];
+
+  const limitFields = [
+    ["maxWins", "Wins", "1"],
+    ["maxLosses", "Losses", "1"],
+    ["maxTrades", "Trades", "1"],
+    ["takeProfit", "Take profit", "0.01"],
+    ["stopLoss", "Stop loss", "0.01"],
+  ] as const;
+
+  function toggleType(group: TradeTypeGroup) {
+    if (!s) return;
+    const types = s.filter.tradeTypes;
+    s.filter.tradeTypes = types.includes(group) ? types.filter((t) => t !== group) : [...types, group];
+  }
+</script>
+
+<div class="px-4">
+  <Group title="Accounts">
+    <TokenPanel role="master" />
+    <TokenPanel role="follower" />
+  </Group>
+
+  {#if s}
+    {#if running}
+      <p class="mt-3 rounded-md bg-line/50 px-3 py-2 text-sm text-muted">Stop the session to change settings.</p>
+    {/if}
+
+    <fieldset disabled={running} class="contents">
+      <Group title="Pattern and stake">
+        <label class="block space-y-1">
+          <span class="text-sm">Pattern</span>
+          <input
+            class="field text-lg font-semibold tracking-[0.3em]"
+            maxlength="20"
+            spellcheck="false"
+            autocomplete="off"
+            inputmode="numeric"
+            bind:value={s.pattern}
+          />
+          <span class={fieldError("pattern") ? "error" : "hint"}>
+            {fieldError("pattern") ?? "1 = master win, 0 = master loss. Copies the master's next trade when its latest results end with this."}
+          </span>
+        </label>
+
+        <div class="grid grid-cols-2 gap-3">
+          <label class="block space-y-1">
+            <span class="text-sm">Stake</span>
+            <input class="field" type="number" step="0.01" min="0.35" bind:value={s.stake.stake} disabled={s.stake.followMasterStake} />
+          </label>
+          <label class="block space-y-1">
+            <span class="text-sm">Max stake</span>
+            <input class="field" type="number" step="0.01" min="0.35" bind:value={s.stake.maxStake} />
+          </label>
+        </div>
+        {#if fieldError("stake.stake") ?? fieldError("stake.maxStake")}
+          <p class="error">{fieldError("stake.stake") ?? fieldError("stake.maxStake")}</p>
+        {/if}
+        <label class="flex items-center gap-2 text-sm">
+          <input type="checkbox" bind:checked={s.stake.followMasterStake} />
+          Use the master's stake
+        </label>
+      </Group>
+
+      <Group title="Stake progression" open={false}>
+        <label class="flex items-center gap-2 text-sm">
+          <input type="checkbox" bind:checked={s.stake.safeMode} />
+          Safe mode (fixed stake, no progression)
+        </label>
+        <div class="grid grid-cols-2 gap-3" class:opacity-50={s.stake.safeMode}>
+          <label class="block space-y-1">
+            <span class="text-sm">Multiplier</span>
+            <input class="field" type="number" step="0.1" min="1" max="100" bind:value={s.stake.multiplier} />
+          </label>
+          <label class="block space-y-1">
+            <span class="text-sm">Compound wins</span>
+            <input class="field" type="number" min="0" max="50" bind:value={s.stake.maxCompound} />
+          </label>
+          <label class="block space-y-1">
+            <span class="text-sm">Martingale after</span>
+            <input class="field" type="number" min="1" max="50" bind:value={s.stake.martingaleAfter} />
+          </label>
+          <label class="block space-y-1">
+            <span class="text-sm">Martingale steps</span>
+            <input class="field" type="number" min="0" max="50" bind:value={s.stake.maxMartingale} />
+          </label>
+        </div>
+        <label class="block space-y-1">
+          <span class="text-sm">After the last martingale step loses</span>
+          <select class="field" bind:value={s.stake.onMaxMartingale}>
+            <option value="stop">Stop the session</option>
+            <option value="continue">Keep the last stake</option>
+          </select>
+        </label>
+        {#each form.fieldErrors.filter((e) => e.field.startsWith("stake.") && e.field !== "stake.stake" && e.field !== "stake.maxStake") as e (e.field)}
+          <p class="error">{e.message}</p>
+        {/each}
+        <p class="hint">Martingale multiplies the stake after the follower loses in a row; compound after it wins in a row. Both need a multiplier above 1.</p>
+      </Group>
+
+      <Group title="Copy only" open={false}>
+        <div class="space-y-1.5">
+          <span class="text-sm">Trade types</span>
+          <div class="grid grid-cols-2 gap-1">
+            {#each tradeTypes as [group, label] (group)}
+              <label class="flex items-center gap-2 text-sm">
+                <input type="checkbox" checked={s.filter.tradeTypes.includes(group)} onchange={() => toggleType(group)} />
+                {label}
+              </label>
+            {/each}
+          </div>
+          {#if !s.filter.tradeTypes.length}<p class="hint">Every copyable trade type is copied.</p>{/if}
+        </div>
+        <SymbolPicker bind:selected={s.filter.symbols} />
+      </Group>
+
+      <Group title="Auto-stop">
+        <p class="hint">The follower stops at the first limit reached. Leave a box empty to turn it off.</p>
+        <div class="grid grid-cols-3 gap-2">
+          {#each limitFields.slice(0, 3) as [key, label, step] (key)}
+            <label class="block space-y-1">
+              <span class="text-sm">{label}</span>
+              <input class="field" type="number" min={step} {step} value={s.limits[key] ?? ""} oninput={(e) => (s.limits[key] = optionalNumber(e.currentTarget.value))} />
+            </label>
+          {/each}
+        </div>
+        <div class="grid grid-cols-2 gap-2">
+          {#each limitFields.slice(3) as [key, label, step] (key)}
+            <label class="block space-y-1">
+              <span class="text-sm">{label}</span>
+              <input class="field" type="number" min="0" {step} value={s.limits[key] ?? ""} oninput={(e) => (s.limits[key] = optionalNumber(e.currentTarget.value))} />
+            </label>
+          {/each}
+        </div>
+        {#each form.fieldErrors.filter((e) => e.field.startsWith("limits.")) as e (e.field)}
+          <p class="error">{e.message}</p>
+        {/each}
+      </Group>
+    </fieldset>
+  {/if}
+</div>

@@ -1,48 +1,52 @@
 <script lang="ts">
-  import ConnectionChip from "./components/ConnectionChip.svelte";
-  import MasterLog from "./components/MasterLog.svelte";
+  import CloseDialog from "./components/CloseDialog.svelte";
+  import LogStrip from "./components/LogStrip.svelte";
   import MatchTable from "./components/MatchTable.svelte";
-  import SessionPanel from "./components/SessionPanel.svelte";
-  import TokenPanel from "./components/TokenPanel.svelte";
-  import { connections, watchConnections } from "./lib/connections.svelte";
-  import { engine, watchEngine } from "./lib/engine.svelte";
+  import Onboarding from "./components/Onboarding.svelte";
+  import SessionStatus from "./components/SessionStatus.svelte";
+  import SettingsForm from "./components/SettingsForm.svelte";
+  import TopBar from "./components/TopBar.svelte";
+  import { watchConnections } from "./lib/connections.svelte";
+  import { watchEngine } from "./lib/engine.svelte";
+  import { form, loadSettings } from "./lib/settings.svelte";
 
-  let session: SessionPanel;
-  const running = $derived(engine.snapshot.running);
-  const ready = $derived(connections.master.status === "connected" && connections.follower.status === "connected");
+  let topBar: TopBar;
+  let onboarding: Onboarding;
 
-  watchConnections();
-  watchEngine();
+  Promise.all([watchConnections(), watchEngine(), loadSettings()]).then(() => onboarding.openIfNeeded());
+
+  /** Space starts or stops, unless typing or a control has focus. */
+  function onKeydown(event: KeyboardEvent) {
+    const target = event.target as HTMLElement;
+    const interactive = target.closest("input, textarea, select, button, summary, dialog, [contenteditable]");
+    if (event.code === "Space" && !interactive && !event.repeat) {
+      event.preventDefault();
+      topBar.toggle();
+    }
+  }
 </script>
 
+<svelte:window onkeydown={onKeydown} />
+
 <div class="flex h-full flex-col">
-  <header class="flex items-center gap-3 border-b border-zinc-200 px-4 py-2 dark:border-zinc-800">
-    <h1 class="mr-auto text-sm font-semibold">Deriv Copy Trader</h1>
-    <ConnectionChip connection={connections.master} />
-    <ConnectionChip connection={connections.follower} />
-    <button
-      class="rounded-lg px-5 py-1.5 text-sm font-semibold text-white disabled:opacity-40
-        {running ? 'bg-red-600 hover:bg-red-500' : 'bg-emerald-600 hover:bg-emerald-500'}"
-      disabled={!running && !ready}
-      title={!running && !ready ? "Connect both accounts first" : ""}
-      onclick={() => session.toggle()}
-    >
-      {running ? "Stop" : "Start"}
-    </button>
-  </header>
+  <TopBar bind:this={topBar} />
 
   <div class="flex min-h-0 flex-1">
-    <aside class="w-80 shrink-0 space-y-6 overflow-y-auto border-r border-zinc-200 p-4 dark:border-zinc-800">
-      <TokenPanel role="master" />
-      <TokenPanel role="follower" />
-      <SessionPanel bind:this={session} />
+    <aside class="w-[21rem] shrink-0 overflow-y-auto border-r border-line" aria-label="Settings">
+      <SettingsForm />
+      {#if form.error}<p class="error px-4 pb-4">{form.error}</p>{/if}
     </aside>
-    <main class="flex min-w-0 flex-1 flex-col gap-6 overflow-y-auto p-6">
-      <MasterLog />
-      <section class="space-y-2">
-        <h3 class="text-xs font-semibold uppercase tracking-wide text-zinc-500">Match history</h3>
+
+    <main class="flex min-w-0 flex-1 flex-col gap-8 overflow-y-auto px-8 py-7">
+      <LogStrip />
+      <SessionStatus />
+      <section class="space-y-2" aria-labelledby="history-title">
+        <h2 id="history-title" class="text-sm font-semibold">Copied trades</h2>
         <MatchTable />
       </section>
     </main>
   </div>
 </div>
+
+<Onboarding bind:this={onboarding} />
+<CloseDialog />
