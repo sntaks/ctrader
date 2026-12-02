@@ -46,6 +46,7 @@ Errors come back as `{"errors":[{"status","code","message"}]}`. Codes include `V
 | Item | Laravel | Live docs | Action for Rust |
 |---|---|---|---|
 | `symbol` field name | `underlying_symbol` | `underlying_symbol` | Same. |
+| POC fields the copy parser uses | `tick_count`, `shortcode`, `barrier`, `entry_spot`, `date_start`/`date_expiry`, `underlying_symbol`, `contract_type` | Not shown in the docs' example | **Seen live on 2026-12-03** (demo, 1HZ100V tick contract): all of these are present. `tick_count`, `date_*` and `contract_id` are numbers; `barrier`, `entry_spot`, `buy_price` and `profit` are strings. There is no `duration`/`duration_unit` on a tick contract. Three demo matches were bought and settled. |
 | `transaction` barriers | reads `barrier`/`high_barrier`/`low_barrier` as a fallback | **Removed** from `transaction` | Take barriers only from `proposal_open_contract`, as Laravel already prefers. |
 | POC numeric fields | casts with `is_numeric` | `buy_price`, `sell_price`, `profit`, `entry_spot`, `bid_price`, `payout` are **strings** (`sell_price` may be null) | Use a serde deserializer that accepts a string or a number. |
 | POC `entry_tick` | read as a fallback | renamed `entry_spot` | Use `entry_spot` only. |

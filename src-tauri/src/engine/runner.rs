@@ -472,6 +472,7 @@ impl Engine {
         let contract = match CopyContract::parse(&transaction, &contract) {
             Ok(contract) => contract,
             Err(reason) => {
+                tracing::info!(%reason, "master trade not copyable; skipped");
                 self.notice = Some(format!("Skipped a master trade: {reason}"));
                 return;
             }
@@ -481,6 +482,7 @@ impl Engine {
         let order = match run.session.on_master_contract(contract, match_id) {
             CopyDecision::Place(order) => *order,
             CopyDecision::Skip(reason) => {
+                tracing::info!(?reason, "pattern matched but the copy was skipped");
                 self.notice = skip_notice(&reason);
                 return;
             }
@@ -510,7 +512,14 @@ impl Engine {
             return;
         }
 
-        tracing::info!(match_id = %order.match_id, symbol = %order.contract.symbol, stake = order.stake, "pattern matched; buying");
+        tracing::info!(
+            match_id = %order.match_id,
+            symbol = %order.contract.symbol,
+            contract_type = %order.contract.contract_type,
+            duration = %format!("{}{}", order.contract.duration, order.contract.duration_unit),
+            stake = order.stake,
+            "pattern matched; buying"
+        );
         run.current = Some(record);
         run.current_order = Some((order.clone(), now_secs()));
         self.spawn_buy(order);
