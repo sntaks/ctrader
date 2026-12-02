@@ -68,6 +68,13 @@ impl OutcomeQueue {
         ready
     }
 
+    /// Some outcome is still being looked up: the log may be missing results.
+    pub fn has_pending(&self) -> bool {
+        self.slots
+            .iter()
+            .any(|slot| !matches!(slot, Slot::Ready(_)))
+    }
+
     pub fn clear(&mut self) {
         self.slots.clear();
     }
@@ -92,8 +99,10 @@ mod tests {
         queue.hold_contract("7".into());
         queue.push(false);
         assert_eq!(queue.drain_ready(), Vec::<bool>::new());
+        assert!(queue.has_pending());
 
         queue.resolve_contract("7", Some(true));
+        assert!(!queue.has_pending());
         assert_eq!(queue.drain_ready(), [true, false]);
     }
 

@@ -25,7 +25,33 @@ use crate::role::Role;
 
 /// How far before a buy to look when searching for the contract it may have opened.
 const RECONCILE_SLACK_SECS: u64 = 10;
-const RETRY_DELAY: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone)]
+pub struct EngineConfig {
+    /// Waits before each search for the contract of an unconfirmed buy. The buy is declared failed
+    /// only after every search finds nothing; until then no other buy can happen.
+    pub reconcile_delays: Vec<Duration>,
+    pub retry_delay: Duration,
+}
+
+impl Default for EngineConfig {
+    fn default() -> Self {
+        Self {
+            reconcile_delays: vec![
+                Duration::from_secs(2),
+                Duration::from_secs(10),
+                Duration::from_secs(30),
+            ],
+            retry_delay: Duration::from_secs(5),
+        }
+    }
+}
+
+const WAITING_FOR_RESULTS: &str =
+    "Skipped a master trade: earlier master results were still loading.";
+
+/// How long after a failed buy a late confirmation from Deriv is still flagged.
+const LATE_CONFIRMATION_SECS: u64 = 300;
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Type)]
 #[serde(rename_all = "camelCase")]
@@ -144,7 +170,11 @@ pub struct EngineHandle {
 }
 
 impl EngineHandle {
-    pub fn spawn(sink: Box<dyn EngineSink>, limiter: Arc<RateLimiter>) -> Self {
+    pub fn spawn(
+        sink: Box<dyn EngineSink>,
+        limiter: Arc<RateLimiter>,
+        config: EngineConfig,
+    ) -> Self {
         let (inputs, receiver) = mpsc::unbounded_channel();
         let running = Arc::new(AtomicBool::new(false));
 
@@ -152,6 +182,7 @@ impl EngineHandle {
             inputs: inputs.clone(),
             sink,
             limiter,
+            config,
             running: running.clone(),
             run: None,
             notice: None,
@@ -216,6 +247,11 @@ struct Run {
     /// The order behind `current`, kept for reconciling an unknown buy.
     current_order: Option<(MatchOrder, u64)>,
     reconcile_wanted: bool,
+    reconcile_in_flight: bool,
+    reconcile_misses: usize,
+    reconcile_errors: usize,
+    /// The last match whose buy failed, and when: a confirmation arriving after that is flagged.
+    last_failed: Option<(MatchRecord, u64)>,
     shapes_logged: [bool; 2],
 }
 
@@ -223,6 +259,7 @@ struct Engine {
     inputs: mpsc::UnboundedSender<Input>,
     sink: Box<dyn EngineSink>,
     limiter: Arc<RateLimiter>,
+    config: EngineConfig,
     running: Arc<AtomicBool>,
     run: Option<Run>,
     notice: Option<String>,
@@ -292,6 +329,10 @@ impl Engine {
             current: None,
             current_order: None,
             reconcile_wanted: false,
+            reconcile_in_flight: false,
+            reconcile_misses: 0,
+            reconcile_errors: 0,
+            last_failed: None,
             shapes_logged: [false; 2],
         });
 
@@ -337,17 +378,7 @@ impl Engine {
             Input::FollowerPoc(contract) => self.on_follower_contract(&contract),
             Input::ResubscribePoc => self.subscribe_follower_contract(),
             Input::Reconcile => self.reconcile(),
-            Input::Reconciled { match_id, result } => match result {
-                Ok(Some(contract_id)) => self.accept(&match_id, contract_id),
-                Ok(None) => self.fail(
-                    &match_id,
-                    "Deriv shows no contract for this buy; nothing was opened.".into(),
-                ),
-                Err(error) => {
-                    tracing::warn!(%error, "reconciling the unknown buy failed; retrying");
-                    self.later(Input::Reconcile);
-                }
-            },
+            Input::Reconciled { match_id, result } => self.on_reconciled(match_id, result),
             Input::Start { .. } | Input::Stop | Input::Snapshot(_) => unreachable!("handled above"),
         }
     }
@@ -361,6 +392,13 @@ impl Engine {
             ClientEvent::Message(message) if msg_type(&message) == Some("transaction") => {
                 match run.tracker.on_transaction(&message["transaction"]) {
                     Some(MasterEvent::Bought { contract_id }) => {
+                        // Never decide on a log that is still missing earlier results.
+                        if run.outcomes.has_pending() {
+                            if run.session.phase() == &Phase::Armed {
+                                self.notice = Some(WAITING_FOR_RESULTS.into());
+                            }
+                            return;
+                        }
                         if !run.session.wants_copy() {
                             return;
                         }
@@ -422,6 +460,10 @@ impl Engine {
         };
 
         let run = self.run.as_mut().expect("active run");
+        if run.outcomes.has_pending() {
+            self.notice = Some(WAITING_FOR_RESULTS.into());
+            return;
+        }
         if !run.shapes_logged[0] {
             run.shapes_logged[0] = true;
             tracing::info!(shape = %shape(&contract), "master contract (POC) shape");
@@ -537,14 +579,16 @@ impl Engine {
                     self.on_follower_contract(&message["proposal_open_contract"])
                 }
                 // A buy answer that arrived after its request gave up.
-                Some("buy") => {
-                    if let (Phase::BuyUnknown { match_id }, Some(contract_id)) = (
-                        run.session.phase().clone(),
-                        id(&message["buy"]["contract_id"]),
-                    ) {
-                        self.accept(&match_id, contract_id);
+                Some("buy") => match (
+                    run.session.phase().clone(),
+                    id(&message["buy"]["contract_id"]),
+                ) {
+                    (Phase::BuyUnknown { match_id }, Some(contract_id)) => {
+                        self.accept(&match_id, contract_id)
                     }
-                }
+                    (_, Some(contract_id)) => self.on_late_confirmation(contract_id, None),
+                    _ => {}
+                },
                 Some("transaction") => {
                     let transaction = &message["transaction"];
                     let symbol = transaction["underlying_symbol"].as_str();
@@ -558,6 +602,11 @@ impl Engine {
                         .is_some_and(|c| symbol.is_none_or(|s| s == c.symbol))
                     {
                         self.accept(&match_id, contract_id);
+                    } else if transaction["action"].as_str() == Some("buy")
+                        && let Some(contract_id) = id(&transaction["contract_id"])
+                    {
+                        let symbol = symbol.map(str::to_string);
+                        self.on_late_confirmation(contract_id, symbol.as_deref());
                     }
                 }
                 _ => {}
@@ -598,7 +647,8 @@ impl Engine {
                         Some(format!("{error} Checking whether the buy went through…"));
                 });
                 if connected {
-                    self.later(Input::Reconcile);
+                    let delay = self.config.reconcile_delays[0];
+                    self.later(Input::Reconcile, delay);
                 }
             }
         }
@@ -611,6 +661,8 @@ impl Engine {
         }
         tracing::info!(%match_id, %contract_id, "follower contract open");
         run.reconcile_wanted = false;
+        run.reconcile_misses = 0;
+        run.reconcile_errors = 0;
         self.update_current(|record| {
             record.status = MatchStatus::Open;
             record.follower_contract_id = Some(contract_id);
@@ -626,11 +678,15 @@ impl Engine {
         }
         tracing::warn!(%match_id, %reason, "follower buy failed");
         run.reconcile_wanted = false;
+        run.reconcile_misses = 0;
+        run.reconcile_errors = 0;
         self.notice = Some(format!("Follower buy failed: {reason}"));
         self.update_current(|record| {
             record.status = MatchStatus::BuyFailed;
             record.message = Some(reason);
         });
+        let run = self.run.as_mut().expect("active run");
+        run.last_failed = run.current.clone().map(|record| (record, now_secs()));
         self.finish_current();
     }
 
@@ -642,6 +698,7 @@ impl Engine {
         };
         let request = json!({"proposal_open_contract": 1, "contract_id": numeric(contract_id), "subscribe": 1});
         let inputs = self.inputs.clone();
+        let retry_delay = self.config.retry_delay;
 
         self.spawn_request(Role::Follower, request, move |result| match result {
             Ok(message) => Input::FollowerPoc(message["proposal_open_contract"].clone()),
@@ -650,7 +707,7 @@ impl Engine {
                 tracing::warn!(%error, "follower contract subscription failed; retrying");
                 let inputs = inputs.clone();
                 tokio::spawn(async move {
-                    tokio::time::sleep(RETRY_DELAY).await;
+                    tokio::time::sleep(retry_delay).await;
                     let _ = inputs.send(Input::ResubscribePoc);
                 });
                 Input::FollowerPoc(Value::Null)
@@ -704,7 +761,7 @@ impl Engine {
         else {
             return;
         };
-        if !run.follower_connected {
+        if !run.follower_connected || run.reconcile_in_flight {
             return;
         }
 
@@ -714,11 +771,68 @@ impl Engine {
         let match_id = match_id.clone();
         let order = order.clone();
         let since = sent_at.saturating_sub(RECONCILE_SLACK_SECS);
+        self.run.as_mut().expect("active run").reconcile_in_flight = true;
 
         tokio::spawn(async move {
             let result = find_bought_contract(&follower, &limiter, &order, since).await;
             let _ = inputs.send(Input::Reconciled { match_id, result });
         });
+    }
+
+    /// A search found the contract, found nothing, or could not run. Nothing found is only final
+    /// after every scheduled search; errors retry on the same schedule without ever failing the buy.
+    fn on_reconciled(&mut self, match_id: String, result: Result<Option<String>, DerivError>) {
+        let delays = self.config.reconcile_delays.clone();
+        let run = self.run.as_mut().expect("active run");
+        run.reconcile_in_flight = false;
+
+        match result {
+            Ok(Some(contract_id)) => self.accept(&match_id, contract_id),
+            Ok(None) => {
+                run.reconcile_misses += 1;
+                match delays.get(run.reconcile_misses) {
+                    Some(&delay) => self.later(Input::Reconcile, delay),
+                    None => self.fail(
+                        &match_id,
+                        "Deriv shows no contract for this buy; nothing was opened.".into(),
+                    ),
+                }
+            }
+            Err(error) => {
+                run.reconcile_errors += 1;
+                let delay = delays[run.reconcile_errors.min(delays.len() - 1)];
+                tracing::warn!(%error, ?delay, "could not check the unconfirmed buy; retrying");
+                self.later(Input::Reconcile, delay);
+            }
+        }
+    }
+
+    /// Deriv confirmed a buy after it was declared failed. It cannot be tracked any more, so say so loudly.
+    fn on_late_confirmation(&mut self, contract_id: String, symbol: Option<&str>) {
+        let run = self.run.as_mut().expect("active run");
+        if run.session.phase() != &Phase::Armed {
+            return;
+        }
+        let Some((record, failed_at)) = &run.last_failed else {
+            return;
+        };
+        if now_secs().saturating_sub(*failed_at) > LATE_CONFIRMATION_SECS
+            || symbol.is_some_and(|s| s != record.symbol)
+        {
+            return;
+        }
+
+        let mut record = record.clone();
+        run.last_failed = None;
+        let message = format!(
+            "Deriv confirmed this buy after it was marked failed (contract {contract_id}). It is open on the follower account but not tracked here."
+        );
+        tracing::error!(match_id = %record.match_id, %contract_id, "late buy confirmation for a failed match");
+        record.message = Some(message.clone());
+        self.notice = Some(message);
+        if let Err(error) = self.sink.record_match(&record) {
+            tracing::error!(%error, "could not record the late confirmation");
+        }
     }
 
     // ─── Helpers ─────────────────────────────────────────────────────────────
@@ -744,8 +858,17 @@ impl Engine {
     fn halt(&mut self, reason: String) {
         tracing::error!(%reason, "stopping the session");
         self.notice = Some(reason);
-        if let Some(run) = self.run.as_mut() {
-            run.session.abort(StopReason::ConnectionLost);
+        let Some(run) = self.run.as_mut() else {
+            return;
+        };
+        run.session.abort(StopReason::ConnectionLost);
+        if run.current.is_some() {
+            self.update_current(|record| {
+                record.message = Some(
+                    "The session stopped before this trade finished. It still settles on Deriv; check the follower account."
+                        .into(),
+                );
+            });
         }
     }
 
@@ -772,10 +895,10 @@ impl Engine {
         });
     }
 
-    fn later(&self, input: Input) {
+    fn later(&self, input: Input, delay: Duration) {
         let inputs = self.inputs.clone();
         tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(2)).await;
+            tokio::time::sleep(delay).await;
             let _ = inputs.send(input);
         });
     }
@@ -876,6 +999,9 @@ async fn find_bought_contract(
         .as_array()
         .cloned()
         .unwrap_or_default();
+    if let Some(first) = open.first() {
+        tracing::info!(shape = %shape(first), "follower portfolio row shape");
+    }
     if let Some(found) = open.iter().find(|row| is_order_row(row, order, since)) {
         return Ok(id(&found["contract_id"]));
     }
@@ -890,6 +1016,9 @@ async fn find_bought_contract(
         .as_array()
         .cloned()
         .unwrap_or_default();
+    if let Some(first) = rows.first() {
+        tracing::info!(shape = %shape(first), "follower profit table row shape");
+    }
     Ok(rows
         .iter()
         .find(|row| is_order_row(row, order, since))

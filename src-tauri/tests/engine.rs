@@ -9,7 +9,7 @@ use std::time::Duration;
 use deriv_copy_trader_lib::deriv::limiter::RateLimiter;
 use deriv_copy_trader_lib::deriv::{ClientConfig, ClientHandle, DerivConfig, RestClient};
 use deriv_copy_trader_lib::engine::runner::{
-    EngineHandle, EngineSink, EngineSnapshot, MatchRecord, MatchStatus, PhaseView,
+    EngineConfig, EngineHandle, EngineSink, EngineSnapshot, MatchRecord, MatchStatus, PhaseView,
 };
 use deriv_copy_trader_lib::engine::session::{Limits, SessionSettings, StopReason};
 use deriv_copy_trader_lib::role::Role;
@@ -66,7 +66,18 @@ async fn start(settings: SessionSettings) -> Harness {
         app_id: Some(mock_deriv::APP_ID.into()),
     });
     let (sink, out) = mpsc::unbounded_channel();
-    let engine = EngineHandle::spawn(Box::new(ChannelSink(sink)), Arc::new(RateLimiter::new(80)));
+    let engine = EngineHandle::spawn(
+        Box::new(ChannelSink(sink)),
+        Arc::new(RateLimiter::new(80)),
+        EngineConfig {
+            reconcile_delays: vec![
+                Duration::from_millis(100),
+                Duration::from_millis(300),
+                Duration::from_millis(600),
+            ],
+            retry_delay: Duration::from_millis(200),
+        },
+    );
 
     let mut clients = Vec::new();
     for (role, account) in [
@@ -390,5 +401,77 @@ async fn stop_mid_trade_waits_for_settlement() {
     assert_eq!(
         (snapshot.stop_reason, snapshot.stats.wins),
         (Some(StopReason::User), 1)
+    );
+}
+
+#[tokio::test]
+async fn never_copies_while_an_earlier_master_result_is_still_loading() {
+    let mut h = start(settings("1")).await;
+    h.master_wins().await;
+    h.snapshot_where(|s| s.log == "1", "master win").await;
+
+    // A sale whose buy was never seen: its result (a loss) takes a while to look up…
+    let unseen = h.mock.master_buys(digit_contract(), 1.0, false);
+    h.mock.slow_lookups.lock().unwrap().insert(unseen, 500);
+    h.mock.settle(unseen, -1.0);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // …and the master buys again meanwhile. The log reads "1" but is really "10".
+    h.mock.master_buys(digit_contract(), 1.0, true);
+
+    h.snapshot_where(|s| s.log == "10", "the loss lands").await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        h.mock.received_of("proposal"),
+        0,
+        "no copy decided on an incomplete log"
+    );
+}
+
+#[tokio::test]
+async fn an_unconfirmed_buy_is_searched_again_before_it_is_declared_failed() {
+    let mut h = start(settings("1")).await;
+    *h.mock.buy_mode.lock().unwrap() = BuyMode::DropBeforeReply;
+    h.mock.hide_positions.store(true, Ordering::SeqCst);
+
+    h.master_wins().await;
+    h.snapshot_where(|s| s.log == "1", "master win").await;
+    h.mock.master_buys(digit_contract(), 2.0, true);
+    h.match_where(
+        |m| m.status == MatchStatus::BuyUnknown,
+        "buy outcome unknown",
+    )
+    .await;
+
+    // The first search finds nothing (Deriv is slow to list the contract)…
+    eventually(|| h.mock.received_of("profit_table") >= 1, "a first search").await;
+    *h.mock.buy_mode.lock().unwrap() = BuyMode::Normal;
+    h.mock.hide_positions.store(false, Ordering::SeqCst);
+
+    // …a later one does. The match never shows as failed in between.
+    let record = h
+        .match_where(|m| m.status != MatchStatus::BuyUnknown, "resolved")
+        .await;
+    assert_eq!(record.status, MatchStatus::Open);
+    assert_eq!(h.mock.buys.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn an_unconfirmed_buy_fails_only_after_every_search_misses() {
+    let mut h = start(settings("1")).await;
+    *h.mock.buy_mode.lock().unwrap() = BuyMode::DropBeforeReply;
+    h.mock.hide_positions.store(true, Ordering::SeqCst);
+
+    h.master_wins().await;
+    h.snapshot_where(|s| s.log == "1", "master win").await;
+    h.mock.master_buys(digit_contract(), 2.0, true);
+
+    let failed = h
+        .match_where(|m| m.status == MatchStatus::BuyFailed, "declared failed")
+        .await;
+    assert!(failed.message.unwrap().contains("no contract"));
+    assert!(
+        h.mock.received_of("portfolio") >= 3,
+        "searched once per scheduled attempt"
     );
 }

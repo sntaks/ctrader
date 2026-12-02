@@ -17,7 +17,7 @@ use bridge::{MatchHistory, TauriSink};
 use connections::Connections;
 use deriv::limiter::{RateLimiter, TRADE_BUCKET_PER_MINUTE};
 use deriv::{DerivConfig, RestClient};
-use engine::runner::EngineHandle;
+use engine::runner::{EngineConfig, EngineHandle};
 use store::secrets::KeyringStore;
 
 pub fn specta_builder() -> Builder<tauri::Wry> {
@@ -83,7 +83,7 @@ pub fn run() {
             let limiter = Arc::new(RateLimiter::new(TRADE_BUCKET_PER_MINUTE));
             let engine = {
                 let _runtime = tauri::async_runtime::handle().inner().enter();
-                EngineHandle::spawn(Box::new(sink), limiter)
+                EngineHandle::spawn(Box::new(sink), limiter, EngineConfig::default())
             };
 
             app.manage(history);

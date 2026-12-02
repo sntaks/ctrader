@@ -53,6 +53,10 @@ pub struct Mock {
     pub rate_limited: AtomicBool,
     pub silent_pings: AtomicBool,
     pub buy_mode: Mutex<BuyMode>,
+    /// `proposal_open_contract` lookups (not subscriptions) for these contracts answer after this many ms.
+    pub slow_lookups: Mutex<HashMap<u64, u64>>,
+    /// While set, `portfolio` and `profit_table` show nothing.
+    pub hide_positions: AtomicBool,
     /// When set, proposals fail with this Deriv error code.
     pub proposal_error: Mutex<Option<&'static str>>,
     issued: Mutex<HashMap<String, String>>,
@@ -191,6 +195,9 @@ impl Mock {
     }
 
     fn rows(&self, account: &str, sold: bool) -> Vec<Value> {
+        if self.hide_positions.load(Ordering::SeqCst) {
+            return Vec::new();
+        }
         let contracts = self.contracts.lock().unwrap();
         let mut rows: Vec<Value> = contracts
             .iter()
@@ -231,6 +238,8 @@ pub async fn start() -> Arc<Mock> {
         silent_pings: AtomicBool::new(false),
         buy_mode: Mutex::new(BuyMode::Normal),
         proposal_error: Mutex::new(None),
+        slow_lookups: Mutex::new(HashMap::new()),
+        hide_positions: AtomicBool::new(false),
         issued: Mutex::new(HashMap::new()),
         contracts: Mutex::new(HashMap::new()),
         next_contract: AtomicU64::new(5000),
@@ -359,10 +368,12 @@ async fn session(mock: Arc<Mock>, mut socket: WebSocket, account: String) {
     let mut transactions = false;
     let mut watched: HashSet<u64> = HashSet::new();
     let mut proposals: HashMap<String, Value> = HashMap::new();
+    let (delayed_tx, mut delayed_rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
 
     loop {
         let outgoing = tokio::select! {
             _ = drop_rx.recv() => return,
+            Some(message) = delayed_rx.recv() => vec![message],
             push = push_rx.recv() => match push {
                 Ok(Push::Transaction { account: to, message }) if transactions && to == account => vec![message],
                 Ok(Push::Contract { contract_id, message }) if watched.contains(&contract_id) => vec![message],
@@ -392,10 +403,21 @@ async fn session(mock: Arc<Mock>, mut socket: WebSocket, account: String) {
                     let contract_id = request["contract_id"].as_u64().unwrap_or_default();
                     match mock.contracts.lock().unwrap().get(&contract_id) {
                         Some(contract) if contract.account == account => {
+                            let reply = json!({"msg_type": "proposal_open_contract", "proposal_open_contract": contract.poc, "req_id": id});
                             if request["subscribe"] == 1 {
                                 watched.insert(contract_id);
                             }
-                            vec![json!({"msg_type": "proposal_open_contract", "proposal_open_contract": contract.poc, "req_id": id})]
+                            match mock.slow_lookups.lock().unwrap().get(&contract_id) {
+                                Some(&ms) if request["subscribe"] != 1 => {
+                                    let delayed_tx = delayed_tx.clone();
+                                    tokio::spawn(async move {
+                                        tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+                                        let _ = delayed_tx.send(reply);
+                                    });
+                                    vec![]
+                                }
+                                _ => vec![reply],
+                            }
                         }
                         _ => vec![json!({"msg_type": "proposal_open_contract", "error": {"code": "ContractNotFound", "message": "no such contract"}, "req_id": id})],
                     }
