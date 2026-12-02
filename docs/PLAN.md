@@ -59,11 +59,11 @@ Idle ──Start──▶ Armed ──log suffix == pattern──▶ Matched
 ```
 Never-duplicate rules (decided):
 1. Each match gets a `match_id` (UUID). The `match_events` row is written as `buy_sent`, with `match_id UNIQUE`, **before** the `buy` goes out. The engine buys only from `Matched`, and leaves `Matched` before it sends.
-2. If the follower socket drops between `buy` and its response, the state becomes `BuyUnknown`. After reconnecting, the engine reconciles:
+2. If the follower socket drops between `buy` and its response, **or the request times out**, the state becomes `BuyUnknown`. The client still delivers a late `buy` response as a stream message, and reconcile uses it. After reconnecting, the engine reconciles:
    - from the follower `transaction` stream (subscribed all session as a second confirmation path);
    - else from `portfolio` / `profit_table` since `sent_at`, matching on symbol, contract type and stake.
    - If no contract is found, the match is marked `buy_failed`. **No automatic rebuy, ever.**
-3. Open follower contract plus disconnect: on reconnect, call `proposal_open_contract {contract_id, subscribe:1}`. Never buy again.
+3. Open follower contract plus disconnect: on reconnect, call `proposal_open_contract {contract_id, subscribe:1}`. Never buy again. Per-contract POC subscriptions are tracked by the engine, not by the client's persistent subscription list, which is re-sent on every reconnect.
 4. A master sell with an unknown buy price (the contract opened before Start or during a gap) triggers a POC fetch by `contract_id`, so the outcome is still logged. Laravel dropped these outcomes.
 5. Master trades **placed** during a master disconnect are not copied late (Laravel rule). Outcomes from the gap: Q8.
 

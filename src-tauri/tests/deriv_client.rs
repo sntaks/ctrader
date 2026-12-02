@@ -172,6 +172,68 @@ async fn reconnects_with_a_fresh_otp_and_resubscribes_after_a_drop() {
 }
 
 #[tokio::test]
+async fn a_response_after_the_timeout_is_still_delivered() {
+    let mock = mock_deriv::start().await;
+    let (client, mut events) = ClientHandle::spawn(
+        rest(mock.base(), Some(mock_deriv::APP_ID)),
+        mock_deriv::TOKEN.into(),
+        "DOT100".into(),
+        ClientConfig {
+            request_timeout: Duration::from_millis(200),
+            ping_interval: Duration::from_secs(30),
+            ..fast_config()
+        },
+    );
+    wait_for(&mut events, |e| matches!(e, ClientEvent::Connected { .. })).await;
+
+    assert_eq!(
+        client.request(json!({"slow": 400})).await,
+        Err(DerivError::Timeout)
+    );
+    let late = wait_for(
+        &mut events,
+        |e| matches!(e, ClientEvent::Message(m) if m["msg_type"] == "slow"),
+    )
+    .await;
+    assert_eq!(
+        late,
+        ClientEvent::Message(json!({"msg_type": "slow", "slow": 400, "req_id": 1}))
+    );
+
+    client.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_lost_pong_is_detected_soon_after_the_ping() {
+    let mock = mock_deriv::start().await;
+    mock.silent_pings.store(true, Ordering::SeqCst);
+    let (client, mut events) = ClientHandle::spawn(
+        rest(mock.base(), Some(mock_deriv::APP_ID)),
+        mock_deriv::TOKEN.into(),
+        "DOT100".into(),
+        ClientConfig {
+            ping_interval: Duration::from_millis(400),
+            pong_timeout: Duration::from_millis(100),
+            ..fast_config()
+        },
+    );
+    wait_for(&mut events, |e| matches!(e, ClientEvent::Connected { .. })).await;
+    let connected_at = std::time::Instant::now();
+
+    wait_for(&mut events, |e| {
+        matches!(e, ClientEvent::Disconnected { .. })
+    })
+    .await;
+    let elapsed = connected_at.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(700),
+        "detected after {elapsed:?}, expected ~500ms not ~800ms"
+    );
+
+    client.shutdown().await;
+}
+
+#[tokio::test]
 async fn reconnects_when_pings_go_unanswered() {
     let mock = mock_deriv::start().await;
     mock.silent_pings.store(true, Ordering::SeqCst);

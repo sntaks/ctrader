@@ -12,7 +12,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot};
-use tokio::time::{Instant, MissedTickBehavior, interval_at, sleep, timeout};
+use tokio::time::{Instant, MissedTickBehavior, interval_at, sleep, sleep_until, timeout};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 
@@ -118,6 +118,10 @@ impl ClientHandle {
     }
 
     /// Send one request and wait for its response. A Deriv `error` comes back as `Err`.
+    ///
+    /// [`DerivError::Disconnected`] and [`DerivError::Timeout`] both mean the outcome is unknown:
+    /// Deriv may have acted on the request. A response that arrives after a timeout is still
+    /// delivered, as a [`ClientEvent::Message`].
     pub async fn request(&self, message: Value) -> Result<Value, DerivError> {
         let (reply, response) = oneshot::channel();
         self.commands
@@ -262,6 +266,10 @@ impl Task {
         }
 
         let end = loop {
+            let pong_deadline = awaiting_pong
+                .map(|(_, sent_at)| sent_at + self.config.pong_timeout)
+                .unwrap_or_else(Instant::now);
+
             tokio::select! {
                 frame = socket.next() => match frame {
                     Some(Ok(Message::Text(text))) => {
@@ -271,10 +279,14 @@ impl Task {
                         if id.is_some() && id == awaiting_pong.map(|(ping_id, _)| ping_id) {
                             awaiting_pong = None;
                         } else if let Some(reply) = id.and_then(|id| pending.remove(&id)) {
-                            let _ = reply.send(match ws_error(&message) {
+                            let result = match ws_error(&message) {
                                 Some(error) => Err(error),
-                                None => Ok(message),
-                            });
+                                None => Ok(message.clone()),
+                            };
+                            if reply.send(result).is_err() {
+                                // The caller gave up waiting; the answer still matters (e.g. a late buy).
+                                self.emit(ClientEvent::Message(message)).await;
+                            }
                         } else {
                             self.emit(ClientEvent::Message(message)).await;
                         }
@@ -307,13 +319,13 @@ impl Task {
                         }
                     }
                 },
+                _ = sleep_until(pong_deadline), if awaiting_pong.is_some() => {
+                    break SessionEnd::Lost("Deriv stopped answering pings".into());
+                }
                 _ = ticker.tick() => {
                     pending.retain(|_, reply| !reply.is_closed());
 
-                    if let Some((_, sent_at)) = awaiting_pong {
-                        if sent_at.elapsed() >= self.config.pong_timeout {
-                            break SessionEnd::Lost("Deriv stopped answering pings".into());
-                        }
+                    if awaiting_pong.is_some() {
                         continue;
                     }
 

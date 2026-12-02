@@ -188,6 +188,9 @@ async fn session(mock: Arc<Mock>, mut socket: WebSocket) {
                     (!mock.silent_pings.load(Ordering::SeqCst)).then(|| json!({"msg_type": "ping", "ping": "pong", "req_id": id}))
                 } else if let Some(value) = request.get("echo") {
                     Some(json!({"msg_type": "echo", "echo": value, "req_id": id}))
+                } else if let Some(ms) = request.get("slow").and_then(Value::as_u64) {
+                    tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+                    Some(json!({"msg_type": "slow", "slow": ms, "req_id": id}))
                 } else if request.get("fail").is_some() {
                     Some(json!({"msg_type": "fail", "error": {"code": "InsufficientBalance", "message": "no money"}, "req_id": id}))
                 } else {

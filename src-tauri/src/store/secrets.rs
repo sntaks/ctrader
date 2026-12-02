@@ -13,18 +13,26 @@ pub trait TokenStore: Send + Sync {
     fn delete(&self, role: Role) -> Result<(), String>;
 }
 
-pub struct KeyringStore;
+pub struct KeyringStore {
+    service: &'static str,
+}
+
+impl Default for KeyringStore {
+    fn default() -> Self {
+        Self { service: SERVICE }
+    }
+}
 
 impl KeyringStore {
-    fn entry(role: Role) -> Result<keyring::Entry, String> {
-        keyring::Entry::new(SERVICE, role.as_str())
+    fn entry(&self, role: Role) -> Result<keyring::Entry, String> {
+        keyring::Entry::new(self.service, role.as_str())
             .map_err(|e| format!("OS keychain unavailable: {e}"))
     }
 }
 
 impl TokenStore for KeyringStore {
     fn get(&self, role: Role) -> Result<Option<String>, String> {
-        match Self::entry(role)?.get_password() {
+        match self.entry(role)?.get_password() {
             Ok(token) => Ok(Some(token)),
             Err(keyring::Error::NoEntry) => Ok(None),
             Err(e) => Err(format!(
@@ -34,13 +42,13 @@ impl TokenStore for KeyringStore {
     }
 
     fn set(&self, role: Role, token: &str) -> Result<(), String> {
-        Self::entry(role)?
+        self.entry(role)?
             .set_password(token)
             .map_err(|e| format!("Could not save the token to the OS keychain: {e}"))
     }
 
     fn delete(&self, role: Role) -> Result<(), String> {
-        match Self::entry(role)?.delete_credential() {
+        match self.entry(role)?.delete_credential() {
             Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
             Err(e) => Err(format!(
                 "Could not remove the token from the OS keychain: {e}"
@@ -85,6 +93,24 @@ pub fn mask(token: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Touches the real OS keychain under a separate service name; run with `cargo test -- --ignored`.
+    #[test]
+    #[ignore]
+    fn keychain_round_trip() {
+        let store = KeyringStore {
+            service: "com.sntaks.derivcopytrader.test",
+        };
+
+        store.set(Role::Master, "round-trip-token").unwrap();
+        assert_eq!(
+            store.get(Role::Master).unwrap().as_deref(),
+            Some("round-trip-token")
+        );
+        store.delete(Role::Master).unwrap();
+        assert_eq!(store.get(Role::Master).unwrap(), None);
+        store.delete(Role::Master).unwrap();
+    }
 
     #[test]
     fn mask_shows_only_the_tail() {

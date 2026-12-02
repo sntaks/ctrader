@@ -25,6 +25,7 @@
   const save = () =>
     run(async () => {
       accounts = await commands.saveToken(role, token);
+      loadedFor = connections[role].maskedToken ?? null;
       token = "";
     });
 
@@ -32,14 +33,19 @@
     run(async () => {
       await commands.clearToken(role);
       accounts = [];
+      loadedFor = null;
     });
 
   const select = (accountId: string) => run(() => commands.selectAccount(role, accountId));
 
+  // The masked token the account list was loaded for: fetch once per token, never in a loop.
+  let loadedFor: string | null = null;
+
   $effect(() => {
-    if (conn.maskedToken && accounts.length === 0) {
-      commands.listAccounts(role).then((list) => (accounts = list)).catch((e) => (error = errorMessage(e)));
-    }
+    const masked = conn.maskedToken;
+    if (busy || !masked || masked === loadedFor) return;
+    loadedFor = masked;
+    commands.listAccounts(role).then((list) => (accounts = list)).catch((e) => (error = errorMessage(e)));
   });
 </script>
 

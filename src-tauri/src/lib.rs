@@ -63,7 +63,7 @@ pub fn run() {
             }
             app.manage(Connections::new(
                 RestClient::new(config),
-                Arc::new(KeyringStore),
+                Arc::new(KeyringStore::default()),
             ));
 
             let handle = app.handle().clone();
