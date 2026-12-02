@@ -32,7 +32,8 @@ impl DerivConfig {
     }
 }
 
-/// One Options account under a token. Deriv does not publish this schema, so every field but the ID is optional.
+/// One Options account under a token. Seen live (2026-12-02): `account_id`, `account_type`, `balance`, `currency`,
+/// `group` and `status`, all strings. Deriv does not document the schema, so every field but the ID stays optional.
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 pub struct Account {
     pub account_id: String,
@@ -193,7 +194,7 @@ async fn error_from(response: Response) -> DerivError {
     }
 }
 
-/// The accounts schema is undocumented: log its field names and JSON types (never values) to type it later.
+/// The accounts schema is undocumented: log its field names and JSON types (never values) to spot changes.
 fn log_shape(data: &Value) {
     let Some(first) = data
         .as_array()
@@ -217,5 +218,5 @@ fn log_shape(data: &Value) {
         })
         .collect();
 
-    tracing::info!(shape = %shape.join(","), "Deriv accounts response shape");
+    tracing::debug!(shape = %shape.join(","), "Deriv accounts response shape");
 }

@@ -56,7 +56,7 @@ Errors come back as `{"errors":[{"status","code","message"}]}`. Codes include `V
 | WS rate limits | not modelled (the limiter is REST-only) | **Sources disagree.** Today's live read: `proposal`+`proposal_open_contract`+`buy`+`sell` 80/min; `portfolio`+`profit_table`+`statement` 30/min; others 220/min; `ping`/`forget`/`forget_all` exempt. The repo's capture (2026-10-21) says 360/min and 14,400/h for the trade bucket. | This app sends a few messages per master trade, so it is safe under either figure. Add a small per-socket bucket at the lower figure (80/min) plus `RateLimit` backoff. |
 | REST rate limits | 300/min and 1000 per 10 min per IP; 80/min per user | same | Only a handful of REST calls per session, so no limiter is needed beyond 429 backoff. |
 | Legacy `authorize` | not used | no sunset date published. The Laravel app warns that legacy tokens "no longer work here". | Don't use it. |
-| GET accounts response schema | `account_id`, `currency`, `status`, (`balance`, `account_type`?) | The docs do not render the schema. | **Unknown.** Log the raw shape on the first demo run (with tokens redacted) and type it then. |
+| GET accounts response schema | `account_id`, `currency`, `status` | The docs do not render the schema. Seen live on 2026-12-02: `account_id`, `account_type`, `balance`, `currency`, `group`, `status`, **all strings** | Typed in `deriv/rest.rs`; `balance` is parsed from a string. |
 
 ## 3. Core business logic
 

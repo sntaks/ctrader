@@ -144,4 +144,4 @@ Models: main model (Opus) for the client/engine design and the reconcile logic. 
 - **Q6.** Profit ≤ 0, including ties and refunds, counts as a loss (0).
 - **Q7.** One token can serve both roles if the accounts differ. Accounts are picked per role.
 - **Q8.** After a master gap, backfill the outcomes from `profit_table` (`date_from` = last seen sell, `sort ASC`), append them in order, and dedupe on `contract_id`. A missed master **buy** is never copied late.
-- Still unknown: the field schema of `GET /accounts`. M2 will log the raw shape (redacted) on a demo token.
+- `GET /accounts` shape confirmed on a live demo account on 2026-12-02 (see the analysis).
