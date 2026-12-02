@@ -49,6 +49,15 @@ impl Pattern {
         self.0.is_empty()
     }
 
+    /// Losses at the end of the pattern.
+    pub fn trailing_losses(&self) -> usize {
+        self.0.iter().rev().take_while(|&&win| !win).count()
+    }
+
+    pub fn has_win(&self) -> bool {
+        self.0.contains(&true)
+    }
+
     /// The log ends with the whole pattern.
     pub fn matches(&self, log: &MasterLog) -> bool {
         log.0.ends_with(&self.0)

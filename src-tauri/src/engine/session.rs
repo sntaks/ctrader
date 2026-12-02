@@ -136,6 +136,22 @@ impl SessionSettings {
             );
         }
 
+        // A copy only happens once the log ends with the pattern, so the master's losing streak at that
+        // moment is the pattern's own trailing losses (unless the pattern is all losses).
+        if let Ok(pattern) = &pattern
+            && pattern.has_win()
+            && self.wait_for_loss as usize > pattern.trailing_losses()
+        {
+            errors.push(FieldError {
+                field: "waitForLoss".into(),
+                message: format!(
+                    "This pattern ends with {} loss(es), so waiting for {} can never be met.",
+                    pattern.trailing_losses(),
+                    self.wait_for_loss
+                ),
+            });
+        }
+
         match pattern {
             Ok(pattern) if errors.is_empty() => Ok(pattern),
             _ => Err(errors),
@@ -448,7 +464,10 @@ impl Session {
         if l.take_profit.is_some_and(|tp| s.profit >= tp) {
             return Some(StopReason::TakeProfit);
         }
-        if l.stop_loss.is_some_and(|sl| s.profit <= -sl) {
+        // Also stop once what is left of the stop loss cannot pay the minimum stake: no trade could ever be placed.
+        if l.stop_loss
+            .is_some_and(|sl| round2(sl + s.profit) < MIN_STAKE)
+        {
             return Some(StopReason::StopLoss);
         }
         if self.settings.stake.martingale_exhausted(self.streak) {
@@ -675,38 +694,66 @@ mod tests {
     }
 
     #[test]
-    fn wait_for_loss_counts_master_losses_since_the_start() {
-        let mut session = Session::start(SessionSettings {
-            wait_for_loss: 2,
-            ..settings("1")
-        })
-        .unwrap();
-        feed(&mut session, "01");
-        assert_eq!(skip(&mut session), SkipReason::WaitingForLosses);
+    fn wait_for_loss_that_a_pattern_can_never_meet_is_rejected() {
+        let fields = |pattern: &str, wait: u32| -> Vec<String> {
+            match Session::start(SessionSettings {
+                wait_for_loss: wait,
+                ..settings(pattern)
+            }) {
+                Ok(_) => vec![],
+                Err(errors) => errors.into_iter().map(|e| e.field).collect(),
+            }
+        };
 
+        assert_eq!(fields("101", 1), ["waitForLoss"], "ends in a win");
+        assert_eq!(
+            fields("100", 3),
+            ["waitForLoss"],
+            "only two trailing losses"
+        );
+        assert!(fields("100", 2).is_empty());
+        assert!(
+            fields("00", 5).is_empty(),
+            "an all-loss pattern can count earlier losses"
+        );
+    }
+
+    #[test]
+    fn wait_for_loss_counts_master_losses_before_the_last_match() {
         let mut session = Session::start(SessionSettings {
-            wait_for_loss: 2,
+            wait_for_loss: 3,
             ..settings("0")
         })
         .unwrap();
+        feed(&mut session, "10");
+        assert_eq!(skip(&mut session), SkipReason::WaitingForLosses);
         feed(&mut session, "00");
         place(&mut session, "a");
     }
 
     #[test]
     fn wait_for_loss_once_applies_to_the_first_copy_only() {
-        let mut session = Session::start(SessionSettings {
-            wait_for_loss: 1,
-            wait_for_loss_once: true,
+        let settings_with = |once| SessionSettings {
+            wait_for_loss: 2,
+            wait_for_loss_once: once,
             ..settings("0")
-        })
-        .unwrap();
-        feed(&mut session, "0");
-        complete(&mut session, "a", 1.0);
+        };
 
-        // Next copy: the master log ends in a win but "0" still has to match, then no wait applies.
-        feed(&mut session, "10");
-        place(&mut session, "b");
+        for (once, second_copy_placed) in [(true, true), (false, false)] {
+            let mut session = Session::start(settings_with(once)).unwrap();
+            feed(&mut session, "0");
+            assert_eq!(skip(&mut session), SkipReason::WaitingForLosses);
+            feed(&mut session, "0");
+            complete(&mut session, "a", 1.0);
+
+            feed(&mut session, "10");
+            let decision = session.on_master_contract(contract("R_50", "DIGITEVEN"), "b".into());
+            assert_eq!(
+                matches!(decision, CopyDecision::Place(_)),
+                second_copy_placed,
+                "once = {once}"
+            );
+        }
     }
 
     #[test]
@@ -794,6 +841,15 @@ mod tests {
                     ..Default::default()
                 },
                 [-1.0, -1.0],
+                StopReason::StopLoss,
+            ),
+            // −7.70 of an 8.00 stop loss leaves 0.30: below the minimum stake, so nothing could trade again.
+            (
+                Limits {
+                    stop_loss: Some(8.0),
+                    ..Default::default()
+                },
+                [-5.0, -2.70],
                 StopReason::StopLoss,
             ),
             (

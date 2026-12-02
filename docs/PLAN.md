@@ -66,6 +66,14 @@ Never-duplicate rules (decided):
 3. Open follower contract plus disconnect: on reconnect, call `proposal_open_contract {contract_id, subscribe:1}`. Never buy again. Per-contract POC subscriptions are tracked by the engine, not by the client's persistent subscription list, which is re-sent on every reconnect.
 4. A master sell with an unknown buy price (the contract opened before Start or during a gap) triggers a POC fetch by `contract_id`, so the outcome is still logged. Laravel dropped these outcomes.
 5. Master trades **placed** during a master disconnect are not copied late (Laravel rule). Outcomes from the gap: Q8.
+6. **Outcome order (M4).** A `NeedsContract` fetch, or a gap backfill, can resolve after later sells. Hold later outcomes until it lands, or order them by sell time, so `10` never becomes `01` in the log.
+7. **Unverified POC fields (M4).** The contract parser relies on `tick_count`, `shortcode`, `barrier`, `high_barrier`/`low_barrier`, `duration`/`duration_unit` and `date_start`/`date_expiry`, none of which the live POC example showed. On the first demo master buy, log the POC field names and types (no values). If every Rise/Fall copy is rejected as "not provably Rise/Fall", check whether the new API gives Higher/Lower their own `HIGHER`/`LOWER` types.
+
+Known differences from Laravel (M3):
+- A follower buy that fails after a match still leaves the log cleared, because the brief says to clear on match. Laravel moved its offset only after a successful buy.
+- The `RF` filter group covers `CALL`/`PUT` only, not `CALLE`/`PUTE`, the same as Laravel.
+- Wait-for-loss is checked only after the pattern matches. A setting the pattern can never satisfy is rejected at Start.
+- Once the stop-loss budget left is below the 0.35 minimum stake, the session stops instead of staying armed forever.
 
 ### Shutdown
 - Stop: no new matches. The open follower contract keeps its POC subscription until it settles, and the UI shows "finishing 1 open trade".
