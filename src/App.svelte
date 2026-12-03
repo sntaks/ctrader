@@ -6,14 +6,31 @@
   import SessionStatus from "./components/SessionStatus.svelte";
   import SettingsForm from "./components/SettingsForm.svelte";
   import TopBar from "./components/TopBar.svelte";
-  import { watchConnections } from "./lib/connections.svelte";
-  import { watchEngine } from "./lib/engine.svelte";
+  import { commands } from "./lib/bindings";
+  import { errorMessage, watchConnections } from "./lib/connections.svelte";
+  import { engine, watchEngine } from "./lib/engine.svelte";
   import { form, loadSettings } from "./lib/settings.svelte";
 
   let topBar: TopBar;
   let onboarding: Onboarding;
 
   Promise.all([watchConnections(), watchEngine(), loadSettings()]).then(() => onboarding.openIfNeeded());
+
+  let exporting = $state(false);
+  let exportNote = $state("");
+
+  async function exportHistory() {
+    exporting = true;
+    exportNote = "";
+    try {
+      const count = await commands.exportCsv();
+      if (count != null) exportNote = `Exported ${count} ${count === 1 ? "trade" : "trades"}.`;
+    } catch (e) {
+      exportNote = errorMessage(e);
+    } finally {
+      exporting = false;
+    }
+  }
 
   /** Space starts or stops, unless typing or a control has focus. */
   function onKeydown(event: KeyboardEvent) {
@@ -41,7 +58,17 @@
       <LogStrip />
       <SessionStatus />
       <section class="space-y-2" aria-labelledby="history-title">
-        <h2 id="history-title" class="text-sm font-semibold">Copied trades</h2>
+        <div class="flex items-baseline gap-3">
+          <h2 id="history-title" class="text-sm font-semibold">Copied trades</h2>
+          <span class="ml-auto text-xs text-muted" role="status">{exportNote}</span>
+          <button
+            class="rounded-md border border-line px-3 py-1 text-xs hover:text-ink disabled:opacity-40"
+            disabled={exporting || engine.matches.length === 0}
+            onclick={exportHistory}
+          >
+            Export CSV
+          </button>
+        </div>
         <MatchTable />
       </section>
     </main>

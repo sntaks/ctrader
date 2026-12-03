@@ -10,7 +10,14 @@
     lost: ["Lost", "text-loss"],
     buyFailed: ["Not bought", "text-loss"],
   };
-  const time = (ms: number | null) => (ms ? new Date(ms).toLocaleTimeString() : "");
+  /** Time only for today's trades; older ones get their date too. */
+  function time(ms: number | null) {
+    if (!ms) return "";
+    const at = new Date(ms);
+    return at.toDateString() === new Date().toDateString()
+      ? at.toLocaleTimeString()
+      : at.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
+  }
   const money = (n: number | null | undefined) => (n == null ? "" : `${n > 0 ? "+" : ""}${n.toFixed(2)}`);
 </script>
 

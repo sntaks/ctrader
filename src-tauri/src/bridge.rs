@@ -1,31 +1,17 @@
-//! Engine output to the UI. Matches are also kept in memory until M6 stores them in SQLite.
+//! Engine output to the UI and the history database.
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 
 use tauri::AppHandle;
 use tauri_specta::Event;
 
-use crate::engine::runner::{EngineSink, EngineSnapshot, MatchRecord};
+use crate::engine::outcomes::Outcome;
+use crate::engine::runner::{EngineSink, EngineSnapshot, MatchRecord, SessionStart};
+use crate::engine::session::StopReason;
 use crate::events::{EngineChanged, MatchChanged};
-
-#[derive(Clone, Default)]
-pub struct MatchHistory(Arc<Mutex<Vec<MatchRecord>>>);
-
-impl MatchHistory {
-    /// Newest first.
-    pub fn list(&self) -> Vec<MatchRecord> {
-        self.0.lock().unwrap().iter().rev().cloned().collect()
-    }
-
-    fn upsert(&self, record: &MatchRecord) {
-        let mut records = self.0.lock().unwrap();
-        match records.iter_mut().find(|r| r.match_id == record.match_id) {
-            Some(existing) => *existing = record.clone(),
-            None => records.push(record.clone()),
-        }
-    }
-}
+use crate::recovery::now_millis;
+use crate::store::db::History;
 
 /// How the window may close while a session runs.
 #[derive(Default)]
@@ -38,8 +24,10 @@ pub struct QuitFlags {
 
 pub struct TauriSink {
     pub app: AppHandle,
-    pub history: MatchHistory,
+    pub history: History,
     pub quit: Arc<QuitFlags>,
+    /// The session being recorded. Kept after it ends, so a late update still finds its session.
+    pub session_id: Option<i64>,
 }
 
 impl EngineSink for TauriSink {
@@ -51,8 +39,36 @@ impl EngineSink for TauriSink {
         }
     }
 
+    fn session_started(&mut self, start: &SessionStart) -> Result<(), String> {
+        let id = self
+            .history
+            .start_session(start, now_millis())
+            .map_err(|e| format!("could not save the session: {e}"))?;
+        self.session_id = Some(id);
+        Ok(())
+    }
+
+    fn session_ended(&mut self, reason: StopReason) {
+        if let Some(id) = self.session_id
+            && let Err(error) = self.history.end_session(id, reason, now_millis())
+        {
+            tracing::error!(%error, "could not record the end of the session");
+        }
+    }
+
+    fn master_outcome(&mut self, outcome: &Outcome) {
+        if let Some(id) = self.session_id
+            && let Err(error) = self.history.record_outcome(id, outcome, now_millis())
+        {
+            tracing::warn!(%error, "could not record a master result");
+        }
+    }
+
     fn record_match(&mut self, record: &MatchRecord) -> Result<(), String> {
-        self.history.upsert(record);
+        let session_id = self.session_id.ok_or("no session is being recorded")?;
+        self.history
+            .upsert_match(session_id, record, now_millis())
+            .map_err(|e| e.to_string())?;
         let _ = MatchChanged(record.clone()).emit(&self.app);
         Ok(())
     }

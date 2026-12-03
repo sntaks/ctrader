@@ -1,0 +1,198 @@
+//! Trades left unfinished by an earlier run are looked up again, never bought.
+
+mod mock_deriv;
+
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use deriv_copy_trader_lib::deriv::limiter::RateLimiter;
+use deriv_copy_trader_lib::deriv::{
+    ClientConfig, ClientEvent, ClientHandle, DerivConfig, RestClient,
+};
+use deriv_copy_trader_lib::engine::runner::{MatchRecord, MatchStatus, SessionStart};
+use deriv_copy_trader_lib::engine::session::SessionSettings;
+use deriv_copy_trader_lib::recovery::{NOT_FOUND, Recovery};
+use deriv_copy_trader_lib::store::db::History;
+use mock_deriv::Mock;
+use serde_json::{Value, json};
+use tokio::time::timeout;
+
+fn contract() -> Value {
+    json!({"contract_type": "DIGITEVEN", "underlying_symbol": "R_50", "tick_count": 1})
+}
+
+fn now_ms() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as f64
+}
+
+fn record(match_id: &str, status: MatchStatus, follower_contract_id: Option<u64>) -> MatchRecord {
+    MatchRecord {
+        match_id: match_id.into(),
+        matched_at: now_ms(),
+        master_contract_id: "1".into(),
+        symbol: "R_50".into(),
+        contract_type: "DIGITEVEN".into(),
+        log_snapshot: "1".into(),
+        pattern: "1".into(),
+        stake: 1.0,
+        status,
+        follower_contract_id: follower_contract_id.map(|id| id.to_string()),
+        profit: None,
+        message: None,
+    }
+}
+
+/// A finished session on `follower` holding these matches.
+fn history_with(follower: &str, records: &[MatchRecord]) -> History {
+    let history = History::open_in_memory().unwrap();
+    let session = history
+        .start_session(
+            &SessionStart {
+                settings: SessionSettings::default(),
+                master_account: mock_deriv::MASTER.into(),
+                follower_account: follower.into(),
+                currency: "USD".into(),
+            },
+            0,
+        )
+        .unwrap();
+    for record in records {
+        history.upsert_match(session, record, 0).unwrap();
+    }
+    history.close_unfinished_sessions(1).unwrap();
+    history
+}
+
+async fn follower(mock: &Mock) -> ClientHandle {
+    let rest = RestClient::new(DerivConfig {
+        rest_base: mock.base(),
+        app_id: Some(mock_deriv::APP_ID.into()),
+    });
+    let (client, mut events) = ClientHandle::spawn(
+        rest,
+        mock_deriv::TOKEN.into(),
+        mock_deriv::FOLLOWER.into(),
+        ClientConfig::default(),
+    );
+    timeout(Duration::from_secs(5), async {
+        while let Some(event) = events.recv().await {
+            if matches!(event, ClientEvent::Connected { .. }) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("follower connects");
+    tokio::spawn(async move { while events.recv().await.is_some() {} });
+    client
+}
+
+fn recovery(history: &History, seen: Arc<Mutex<Vec<MatchRecord>>>) -> Recovery {
+    Recovery::new(
+        history.clone(),
+        Arc::new(RateLimiter::new(80)),
+        Arc::new(move |record| seen.lock().unwrap().push(record.clone())),
+        Duration::from_millis(100),
+    )
+}
+
+fn status_of(history: &History, match_id: &str) -> (MatchStatus, Option<f64>, Option<String>) {
+    let record = history.find_match(match_id).unwrap().unwrap();
+    (record.status, record.profit, record.follower_contract_id)
+}
+
+#[tokio::test]
+async fn settles_finds_or_fails_each_unfinished_trade_without_buying() {
+    let mock = mock_deriv::start().await;
+    let settled = mock.follower_holds(contract(), 1.0);
+    mock.settle(settled, 0.95);
+    let unconfirmed_open = mock.follower_holds(contract(), 1.0);
+    let unconfirmed_closed = mock.follower_holds(contract(), 1.0);
+    mock.settle(unconfirmed_closed, -1.0);
+
+    let history = history_with(
+        mock_deriv::FOLLOWER,
+        &[
+            record("open-settled", MatchStatus::Open, Some(settled)),
+            record("sent-open", MatchStatus::BuySent, None),
+            record("unknown-closed", MatchStatus::BuyUnknown, None),
+            record("sent-nothing", MatchStatus::BuySent, None),
+        ],
+    );
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let client = follower(&mock).await;
+    let recovery = recovery(&history, seen.clone());
+
+    let run = tokio::spawn({
+        let client = client.clone();
+        async move { recovery.run(&client).await }
+    });
+    // The open one is only settled once Deriv settles it.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        status_of(&history, "sent-open"),
+        (MatchStatus::Open, None, Some(unconfirmed_open.to_string()))
+    );
+    mock.settle(unconfirmed_open, 0.9);
+    timeout(Duration::from_secs(5), run)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(
+        status_of(&history, "open-settled"),
+        (MatchStatus::Won, Some(0.95), Some(settled.to_string()))
+    );
+    assert_eq!(
+        status_of(&history, "sent-open"),
+        (
+            MatchStatus::Won,
+            Some(0.9),
+            Some(unconfirmed_open.to_string())
+        )
+    );
+    assert_eq!(
+        status_of(&history, "unknown-closed"),
+        (
+            MatchStatus::Lost,
+            Some(-1.0),
+            Some(unconfirmed_closed.to_string())
+        )
+    );
+    let failed = history.find_match("sent-nothing").unwrap().unwrap();
+    assert_eq!(
+        (failed.status, failed.message.as_deref()),
+        (MatchStatus::BuyFailed, Some(NOT_FOUND))
+    );
+
+    assert_eq!(mock.buys.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(mock.received_of("buy") + mock.received_of("proposal"), 0);
+    assert!(
+        seen.lock()
+            .unwrap()
+            .iter()
+            .any(|r| r.match_id == "sent-nothing")
+    );
+}
+
+#[tokio::test]
+async fn leaves_trades_of_another_follower_account_alone() {
+    let mock = mock_deriv::start().await;
+    let history = history_with(
+        "ANOTHER",
+        &[record("elsewhere", MatchStatus::BuySent, None)],
+    );
+    let client = follower(&mock).await;
+
+    recovery(&history, Arc::default())
+        .run(&client)
+        .await
+        .unwrap();
+
+    assert_eq!(status_of(&history, "elsewhere").0, MatchStatus::BuySent);
+    assert_eq!(mock.received_of("portfolio"), 0);
+}

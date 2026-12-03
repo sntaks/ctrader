@@ -148,6 +148,11 @@ impl Mock {
         });
     }
 
+    /// A contract already on the follower account, as if bought in an earlier run.
+    pub fn follower_holds(&self, fields: Value, buy_price: f64) -> u64 {
+        self.open_contract(FOLLOWER, fields, buy_price)
+    }
+
     pub fn follower_contracts(&self) -> Vec<u64> {
         let contracts = self.contracts.lock().unwrap();
         let mut ids: Vec<u64> = contracts

@@ -1,4 +1,5 @@
 import { commands, events, type EngineSnapshot, type MatchRecord } from "./bindings";
+import { errorMessage } from "./connections.svelte";
 
 const idle: EngineSnapshot = {
   running: false,
@@ -27,7 +28,11 @@ export async function watchEngine() {
   });
 
   engine.snapshot = (await commands.engineState()) ?? idle;
-  engine.matches = await commands.matchHistory();
+  try {
+    engine.matches = await commands.matchHistory();
+  } catch (e) {
+    engine.snapshot = { ...engine.snapshot, notice: `Trade history could not be loaded: ${errorMessage(e)}` };
+  }
 }
 
 export const phaseLabel: Record<EngineSnapshot["phase"], string> = {

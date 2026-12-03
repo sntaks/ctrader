@@ -2,18 +2,19 @@
 //! requests arrive as messages; requests run in spawned tasks that report back, so nothing here waits
 //! on the network and no lock guards a trading decision.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use specta::Type;
 use tokio::sync::{mpsc, oneshot};
 
 use super::contract::CopyContract;
 use super::master::{MasterEvent, MasterTracker, contract_profit};
-use super::outcomes::OutcomeQueue;
+use super::outcomes::{Outcome, OutcomeQueue};
 use super::session::{
     CopyDecision, FieldError, MatchOrder, Phase, Session, SessionSettings, SkipReason, Stats,
     StopReason,
@@ -78,7 +79,7 @@ pub struct EngineSnapshot {
     pub notice: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Type)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub enum MatchStatus {
     BuySent,
@@ -107,9 +108,23 @@ pub struct MatchRecord {
     pub message: Option<String>,
 }
 
-/// Where the engine reports to: the UI, and (from M6) the database.
+/// A session about to start, as the sink records it.
+#[derive(Debug, Clone)]
+pub struct SessionStart {
+    pub settings: SessionSettings,
+    pub master_account: String,
+    pub follower_account: String,
+    pub currency: String,
+}
+
+/// Where the engine reports to: the UI and the database.
 pub trait EngineSink: Send + 'static {
     fn snapshot(&mut self, snapshot: &EngineSnapshot);
+    /// Called before the session starts; if it fails, the session does not start.
+    fn session_started(&mut self, start: &SessionStart) -> Result<(), String>;
+    fn session_ended(&mut self, reason: StopReason);
+    /// A master result, in the order it entered the log.
+    fn master_outcome(&mut self, outcome: &Outcome);
     /// Every change of a match. The first call (`BuySent`) happens before the buy is sent; if it
     /// fails, the buy is not sent.
     fn record_match(&mut self, record: &MatchRecord) -> Result<(), String>;
@@ -119,6 +134,8 @@ pub trait EngineSink: Send + 'static {
 pub enum StartError {
     AlreadyRunning,
     InvalidSettings(Vec<FieldError>),
+    /// The session could not be saved, so it was not started.
+    Storage(String),
 }
 
 enum BuyResult {
@@ -313,7 +330,15 @@ impl Engine {
         if self.active().is_some() {
             return Err(StartError::AlreadyRunning);
         }
-        let session = Session::start(settings).map_err(StartError::InvalidSettings)?;
+        let session = Session::start(settings.clone()).map_err(StartError::InvalidSettings)?;
+        self.sink
+            .session_started(&SessionStart {
+                settings,
+                master_account: master.account_id().to_string(),
+                follower_account: follower.account_id().to_string(),
+                currency: currency.clone(),
+            })
+            .map_err(StartError::Storage)?;
 
         tracing::info!(pattern = %session.pattern(), "session started");
         self.notice = None;
@@ -411,8 +436,8 @@ impl Engine {
                             }
                         });
                     }
-                    Some(MasterEvent::Outcome { win, .. }) => {
-                        run.outcomes.push(win);
+                    Some(MasterEvent::Outcome { contract_id, win }) => {
+                        run.outcomes.push(Outcome { contract_id, win });
                         self.flush_outcomes();
                     }
                     Some(MasterEvent::NeedsContract { contract_id }) => {
@@ -549,21 +574,24 @@ impl Engine {
                 .total_cmp(&number(&b["sell_time"]).unwrap_or(0.0))
         });
 
-        let wins = rows
+        let outcomes = rows
             .iter()
             .filter_map(|row| match run.tracker.outcome_from_row(row) {
-                Some(MasterEvent::Outcome { win, .. }) => Some(win),
+                Some(MasterEvent::Outcome { contract_id, win }) => {
+                    Some(Outcome { contract_id, win })
+                }
                 _ => None,
             })
             .collect();
-        run.outcomes.resolve_backfill(wins);
+        run.outcomes.resolve_backfill(outcomes);
         self.flush_outcomes();
     }
 
     fn flush_outcomes(&mut self) {
         let run = self.run.as_mut().expect("active run");
-        for win in run.outcomes.drain_ready() {
-            run.session.on_master_outcome(win);
+        for outcome in run.outcomes.drain_ready() {
+            run.session.on_master_outcome(outcome.win);
+            self.sink.master_outcome(&outcome);
         }
     }
 
@@ -783,7 +811,9 @@ impl Engine {
         self.run.as_mut().expect("active run").reconcile_in_flight = true;
 
         tokio::spawn(async move {
-            let result = find_bought_contract(&follower, &limiter, &order, since).await;
+            let wanted = BoughtContract::of_order(&order);
+            let result =
+                find_bought_contract(&follower, &limiter, &wanted, since, &HashSet::new()).await;
             let _ = inputs.send(Input::Reconciled { match_id, result });
         });
     }
@@ -948,7 +978,14 @@ impl Engine {
 
     fn publish(&mut self) {
         let snapshot = self.snapshot();
-        self.running.store(snapshot.running, Ordering::SeqCst);
+        let was_running = self.running.swap(snapshot.running, Ordering::SeqCst);
+        if was_running
+            && !snapshot.running
+            && let Some(reason) = snapshot.stop_reason
+        {
+            tracing::info!(?reason, "session stopped");
+            self.sink.session_ended(reason);
+        }
         if self.last_snapshot.as_ref() != Some(&snapshot) {
             self.sink.snapshot(&snapshot);
             self.last_snapshot = Some(snapshot);
@@ -996,12 +1033,44 @@ async fn buy(
     }
 }
 
-async fn find_bought_contract(
+/// What a buy would have opened on the follower account.
+pub struct BoughtContract<'a> {
+    pub symbol: &'a str,
+    pub contract_type: &'a str,
+    pub stake: f64,
+}
+
+impl<'a> BoughtContract<'a> {
+    fn of_order(order: &'a MatchOrder) -> Self {
+        Self {
+            symbol: &order.contract.symbol,
+            contract_type: &order.contract.contract_type,
+            stake: order.stake,
+        }
+    }
+
+    pub fn of_record(record: &'a MatchRecord) -> Self {
+        Self {
+            symbol: &record.symbol,
+            contract_type: &record.contract_type,
+            stake: record.stake,
+        }
+    }
+}
+
+/// Search the follower's open positions, then its recently closed ones, for the contract a buy
+/// opened. Contracts in `taken` already belong to another match.
+pub async fn find_bought_contract(
     follower: &ClientHandle,
     limiter: &RateLimiter,
-    order: &MatchOrder,
+    wanted: &BoughtContract<'_>,
     since: u64,
+    taken: &HashSet<String>,
 ) -> Result<Option<String>, DerivError> {
+    let is_wanted = |row: &Value| {
+        is_bought_row(row, wanted, since)
+            && id(&row["contract_id"]).is_some_and(|c| !taken.contains(&c))
+    };
     limiter.acquire().await;
     let portfolio = follower.request(json!({"portfolio": 1})).await?;
     let open = portfolio["portfolio"]["contracts"]
@@ -1011,7 +1080,7 @@ async fn find_bought_contract(
     if let Some(first) = open.first() {
         tracing::info!(shape = %shape(first), "follower portfolio row shape");
     }
-    if let Some(found) = open.iter().find(|row| is_order_row(row, order, since)) {
+    if let Some(found) = open.iter().find(|row| is_wanted(row)) {
         return Ok(id(&found["contract_id"]));
     }
 
@@ -1030,14 +1099,13 @@ async fn find_bought_contract(
     }
     Ok(rows
         .iter()
-        .find(|row| is_order_row(row, order, since))
+        .find(|row| is_wanted(row))
         .and_then(|row| id(&row["contract_id"])))
 }
 
-/// A portfolio or profit-table row that is this order's contract: same symbol and type, bought at
+/// A portfolio or profit-table row that is the wanted contract: same symbol and type, bought at
 /// this stake, no earlier than the buy.
-fn is_order_row(row: &Value, order: &MatchOrder, since: u64) -> bool {
-    let contract = &order.contract;
+fn is_bought_row(row: &Value, contract: &BoughtContract, since: u64) -> bool {
     let prefix = format!("{}_{}_", contract.contract_type, contract.symbol);
     let same_contract = match (
         row["contract_type"].as_str(),
@@ -1052,7 +1120,7 @@ fn is_order_row(row: &Value, order: &MatchOrder, since: u64) -> bool {
     };
     let recent = number(&row["purchase_time"]).is_none_or(|at| at >= since as f64);
     let same_stake =
-        number(&row["buy_price"]).is_none_or(|price| (price - order.stake).abs() < 0.01);
+        number(&row["buy_price"]).is_none_or(|price| (price - contract.stake).abs() < 0.01);
 
     same_contract && recent && same_stake
 }
@@ -1064,7 +1132,7 @@ fn is_trade_bucket(request: &Value) -> bool {
 }
 
 /// Deriv expects numeric contract IDs; keep anything else as text.
-fn numeric(contract_id: &str) -> Value {
+pub fn numeric(contract_id: &str) -> Value {
     contract_id
         .parse::<u64>()
         .map(Value::from)
@@ -1138,24 +1206,25 @@ mod tests {
 
     #[test]
     fn recognises_the_orders_contract_in_portfolio_or_profit_table_rows() {
-        let o = order();
-        assert!(is_order_row(
+        let order = order();
+        let o = BoughtContract::of_order(&order);
+        assert!(is_bought_row(
             &json!({"contract_type": "DIGITEVEN", "underlying_symbol": "R_50", "purchase_time": 105, "buy_price": "1.00"}),
             &o,
             100
         ));
-        assert!(is_order_row(
+        assert!(is_bought_row(
             &json!({"shortcode": "DIGITEVEN_R_50_1.95_105_1T", "purchase_time": 105}),
             &o,
             100
         ));
-        assert!(!is_order_row(
+        assert!(!is_bought_row(
             &json!({"contract_type": "DIGITODD", "underlying_symbol": "R_50", "purchase_time": 105}),
             &o,
             100
         ));
         assert!(
-            !is_order_row(
+            !is_bought_row(
                 &json!({"contract_type": "DIGITEVEN", "underlying_symbol": "R_50", "purchase_time": 90}),
                 &o,
                 100
@@ -1163,7 +1232,7 @@ mod tests {
             "bought before"
         );
         assert!(
-            !is_order_row(
+            !is_bought_row(
                 &json!({"contract_type": "DIGITEVEN", "underlying_symbol": "R_50", "buy_price": 5}),
                 &o,
                 100

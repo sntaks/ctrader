@@ -17,6 +17,8 @@ export const commands = {
 	stopSession: (options?: InvokeOptions) => __TAURI_INVOKE<void>("stop_session", undefined, options),
 	engineState: (options?: InvokeOptions) => __TAURI_INVOKE<EngineSnapshot_Serialize | null>("engine_state", undefined, options),
 	matchHistory: (options?: InvokeOptions) => __TAURI_INVOKE<MatchRecord_Serialize[]>("match_history", undefined, options),
+	/**  Ask where to save, then write every copied trade there. `None` when the user cancels. */
+	exportCsv: (options?: InvokeOptions) => __TAURI_INVOKE<number | null>("export_csv", undefined, options),
 	/**  Symbols Deriv offers right now (for the market filter), by market then name. */
 	activeSymbols: (options?: InvokeOptions) => __TAURI_INVOKE<SymbolInfo[]>("active_symbols", undefined, options),
 	/**  Close now, whatever is running. An open contract still settles on Deriv. */

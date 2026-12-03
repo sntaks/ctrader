@@ -1,19 +1,21 @@
 use serde::Serialize;
 use specta::Type;
 use tauri::{AppHandle, State};
+use tauri_plugin_dialog::DialogExt;
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use serde_json::{Value, json};
 
-use crate::bridge::{MatchHistory, QuitFlags};
+use crate::bridge::QuitFlags;
 use crate::connections::Connections;
 use crate::deriv::{Account, DerivError};
 use crate::engine::runner::{EngineHandle, EngineSnapshot, MatchRecord, StartError};
 use crate::engine::session::{FieldError, SessionSettings};
 use crate::events::{ConnectionState, ConnectionStatus};
 use crate::role::Role;
+use crate::store::db::History;
 use crate::store::settings;
 
 #[derive(Serialize, Type)]
@@ -184,6 +186,10 @@ pub async fn start_session(
             "SessionRunning",
             "A session is already running.",
         )),
+        Err(StartError::Storage(message)) => Err(UiError::new(
+            "Storage",
+            format!("Not started: the trade history could not be saved ({message})."),
+        )),
         Err(StartError::InvalidSettings(fields)) => Err(UiError {
             code: "InvalidSettings".into(),
             message: fields
@@ -212,8 +218,47 @@ pub async fn engine_state(
 
 #[tauri::command]
 #[specta::specta]
-pub fn match_history(history: State<'_, MatchHistory>) -> Vec<MatchRecord> {
-    history.list()
+pub fn match_history(history: State<'_, History>) -> Result<Vec<MatchRecord>, UiError> {
+    history
+        .recent_matches(500)
+        .map_err(|e| UiError::new("Storage", format!("Could not read the trade history: {e}")))
+}
+
+/// Ask where to save, then write every copied trade there. `None` when the user cancels.
+#[tauri::command]
+#[specta::specta]
+pub async fn export_csv(
+    app: AppHandle,
+    history: State<'_, History>,
+) -> Result<Option<u32>, UiError> {
+    let (reply, chosen) = tokio::sync::oneshot::channel();
+    app.dialog()
+        .file()
+        .set_title("Export trade history")
+        .add_filter("CSV", &["csv"])
+        .set_file_name("deriv-copy-trades.csv")
+        .save_file(move |path| {
+            let _ = reply.send(path);
+        });
+    let Some(path) = chosen.await.ok().flatten() else {
+        return Ok(None);
+    };
+    let path = path
+        .into_path()
+        .map_err(|e| UiError::new("Export", format!("Could not use that location: {e}")))?;
+
+    let history = history.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || -> Result<u32, String> {
+        let file = std::fs::File::create(&path).map_err(|e| e.to_string())?;
+        let mut out = std::io::BufWriter::new(file);
+        let count = history.export_csv(&mut out)?;
+        std::io::Write::flush(&mut out).map_err(|e| e.to_string())?;
+        Ok(count as u32)
+    })
+    .await
+    .map_err(|e| UiError::new("Export", e.to_string()))?
+    .map(Some)
+    .map_err(|e| UiError::new("Export", format!("Could not write the file: {e}")))
 }
 
 #[derive(Serialize, Type)]

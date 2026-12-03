@@ -21,15 +21,24 @@ struct Slot {
     client: Option<ClientHandle>,
 }
 
+/// Called each time the follower connection is (re)established.
+pub type OnFollowerConnected = Arc<dyn Fn(ClientHandle) + Send + Sync>;
+
 pub struct Connections {
     rest: RestClient,
     tokens: Arc<dyn TokenStore>,
     slots: Arc<Mutex<HashMap<Role, Slot>>>,
     engine: EngineHandle,
+    on_follower_connected: OnFollowerConnected,
 }
 
 impl Connections {
-    pub fn new(rest: RestClient, tokens: Arc<dyn TokenStore>, engine: EngineHandle) -> Self {
+    pub fn new(
+        rest: RestClient,
+        tokens: Arc<dyn TokenStore>,
+        engine: EngineHandle,
+        on_follower_connected: OnFollowerConnected,
+    ) -> Self {
         let slots = Role::ALL
             .into_iter()
             .map(|role| {
@@ -49,6 +58,7 @@ impl Connections {
             tokens,
             slots: Arc::new(Mutex::new(slots)),
             engine,
+            on_follower_connected,
         }
     }
 
@@ -222,6 +232,7 @@ impl Connections {
             app.clone(),
             self.slots.clone(),
             self.engine.clone(),
+            self.on_follower_connected.clone(),
             role,
             generation,
             events,
@@ -240,6 +251,7 @@ async fn forward(
     app: AppHandle,
     slots: Arc<Mutex<HashMap<Role, Slot>>>,
     engine: EngineHandle,
+    on_follower_connected: OnFollowerConnected,
     role: Role,
     generation: u64,
     mut events: tokio::sync::mpsc::Receiver<ClientEvent>,
@@ -268,6 +280,11 @@ async fn forward(
                 state.status = ConnectionStatus::Connected;
                 state.is_demo = is_demo.or(state.is_demo);
                 state.message = None;
+                if role == Role::Follower
+                    && let Some(client) = slot.client.clone()
+                {
+                    on_follower_connected(client);
+                }
                 true
             }
             ClientEvent::Disconnected { reason, retry_in } => {

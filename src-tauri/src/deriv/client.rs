@@ -84,9 +84,15 @@ enum Command {
 pub struct ClientHandle {
     commands: mpsc::Sender<Command>,
     request_timeout: Duration,
+    account_id: String,
 }
 
 impl ClientHandle {
+    /// The Deriv account this connection trades on.
+    pub fn account_id(&self) -> &str {
+        &self.account_id
+    }
+
     pub fn spawn(
         rest: RestClient,
         token: String,
@@ -98,6 +104,7 @@ impl ClientHandle {
         let handle = Self {
             commands,
             request_timeout: config.request_timeout,
+            account_id: account_id.clone(),
         };
 
         tokio::spawn(

@@ -107,11 +107,19 @@ tests/mock_deriv.rs        tokio WS mock: otp, buy, POC settle, drop mid-contrac
 .github/workflows/build.yml  tauri-action, ubuntu-22.04 + windows-latest
 ```
 
-### SQLite schema (v1)
-- `sessions(id, started_at, ended_at, stop_reason, pattern, settings_json)`
-- `master_outcomes(id, session_id, contract_id UNIQUE, symbol, buy_price, sell_amount, outcome INT, settled_at)`
-- `match_events(id, match_id UNIQUE, session_id, matched_at, log_snapshot, pattern, master_contract_id, follower_contract_id UNIQUE, symbol, contract_type, stake, status, profit, settled_at, failure_reason)`
-  - `status`: `matched | buy_sent | buy_unknown | open | won | lost | buy_failed | skipped`
+### SQLite schema (v1, as built in M6)
+File: `<app data dir>/history.sqlite3`. WAL with `synchronous = FULL`, so the row written before a buy survives a power cut. Migrations are numbered by `PRAGMA user_version`.
+- `sessions(id, started_at, ended_at, stop_reason, pattern, master_account, follower_account, currency, settings_json)`. On launch, a session with no `ended_at` (crash or forced close) is closed with `stop_reason = appClosed`.
+- `master_outcomes(id, session_id, contract_id, win, recorded_at)`, `UNIQUE(session_id, contract_id)`. Written in log order.
+- `match_events(id, match_id UNIQUE, session_id, matched_at, master_contract_id, follower_contract_id UNIQUE, symbol, contract_type, log_snapshot, pattern, stake, status, profit, message, updated_at)`
+  - `status`: `buySent | buyUnknown | open | won | lost | buyFailed` (the `MatchStatus` serde names).
+  - Times are Unix milliseconds.
+
+### Recovery of unfinished trades (M6)
+When the follower connects, rows still `buySent`, `buyUnknown` or `open` from **ended** sessions on **the same follower account** are looked up again. Recovery only reads; it never buys or sells.
+- No contract id: search `portfolio`, then `profit_table`, using the same matcher as the engine's reconcile (symbol, type, stake, bought after the match), skipping contracts already tied to another match. If found, the row becomes `open`. If not, it becomes `buyFailed` ("app closed before Deriv confirmed this buy").
+- With a contract id: a one-off `proposal_open_contract`. A sold contract settles the row (profit ≤ 0 is a loss). An unsold one is checked again after its `date_expiry` (at most every 30 s) while the app runs, or on the next launch.
+- Rows of another follower account are left untouched until that account is connected again.
 
 ## 5. Reuse analysis
 | Area | Approach | Reason |

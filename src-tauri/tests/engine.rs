@@ -8,8 +8,10 @@ use std::time::Duration;
 
 use deriv_copy_trader_lib::deriv::limiter::RateLimiter;
 use deriv_copy_trader_lib::deriv::{ClientConfig, ClientHandle, DerivConfig, RestClient};
+use deriv_copy_trader_lib::engine::outcomes::Outcome;
 use deriv_copy_trader_lib::engine::runner::{
     EngineConfig, EngineHandle, EngineSink, EngineSnapshot, MatchRecord, MatchStatus, PhaseView,
+    SessionStart, StartError,
 };
 use deriv_copy_trader_lib::engine::session::{Limits, SessionSettings, StopReason};
 use deriv_copy_trader_lib::role::Role;
@@ -22,13 +24,33 @@ use tokio::time::timeout;
 enum Out {
     Snapshot(EngineSnapshot),
     Match(MatchRecord),
+    Started(SessionStart),
+    Ended(StopReason),
+    Outcome(Outcome),
 }
 
-struct ChannelSink(mpsc::UnboundedSender<Out>);
+/// Sends everything to the test. With `refuse_start` set, saving a session fails.
+struct ChannelSink(mpsc::UnboundedSender<Out>, bool);
 
 impl EngineSink for ChannelSink {
     fn snapshot(&mut self, snapshot: &EngineSnapshot) {
         let _ = self.0.send(Out::Snapshot(snapshot.clone()));
+    }
+
+    fn session_started(&mut self, start: &SessionStart) -> Result<(), String> {
+        if self.1 {
+            return Err("disk full".into());
+        }
+        let _ = self.0.send(Out::Started(start.clone()));
+        Ok(())
+    }
+
+    fn session_ended(&mut self, reason: StopReason) {
+        let _ = self.0.send(Out::Ended(reason));
+    }
+
+    fn master_outcome(&mut self, outcome: &Outcome) {
+        let _ = self.0.send(Out::Outcome(outcome.clone()));
     }
 
     fn record_match(&mut self, record: &MatchRecord) -> Result<(), String> {
@@ -60,6 +82,15 @@ fn digit_contract() -> Value {
 }
 
 async fn start(settings: SessionSettings) -> Harness {
+    let (harness, started) = launch(settings, false).await;
+    started.expect("session starts");
+    harness
+}
+
+async fn launch(
+    settings: SessionSettings,
+    refuse_start: bool,
+) -> (Harness, Result<(), StartError>) {
     let mock = mock_deriv::start().await;
     let rest = RestClient::new(DerivConfig {
         rest_base: mock.base(),
@@ -67,7 +98,7 @@ async fn start(settings: SessionSettings) -> Harness {
     });
     let (sink, out) = mpsc::unbounded_channel();
     let engine = EngineHandle::spawn(
-        Box::new(ChannelSink(sink)),
+        Box::new(ChannelSink(sink, refuse_start)),
         Arc::new(RateLimiter::new(80)),
         EngineConfig {
             reconcile_delays: vec![
@@ -107,17 +138,16 @@ async fn start(settings: SessionSettings) -> Harness {
         "both accounts subscribed",
     )
     .await;
-    engine
+    let started = engine
         .start(
             settings,
             clients[0].clone(),
             clients[1].clone(),
             "USD".into(),
         )
-        .await
-        .expect("session starts");
+        .await;
 
-    Harness { mock, engine, out }
+    (Harness { mock, engine, out }, started)
 }
 
 async fn eventually(condition: impl Fn() -> bool, what: &str) {
@@ -474,4 +504,56 @@ async fn an_unconfirmed_buy_fails_only_after_every_search_misses() {
         h.mock.received_of("portfolio") >= 3,
         "searched once per scheduled attempt"
     );
+}
+
+#[tokio::test]
+async fn records_the_session_its_master_results_and_its_end() {
+    let mut h = start(settings("00")).await;
+    let contract = h.mock.master_buys(digit_contract(), 1.0, true);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    h.mock.settle(contract, 0.95);
+
+    let mut started = Vec::new();
+    let mut outcomes = Vec::new();
+    let mut ended = Vec::new();
+    let mut stopping = false;
+    timeout(Duration::from_secs(5), async {
+        while let Some(out) = h.out.recv().await {
+            match out {
+                Out::Started(s) => started.push((s.master_account, s.follower_account)),
+                Out::Outcome(o) => outcomes.push((o.contract_id, o.win)),
+                Out::Ended(reason) => ended.push(reason),
+                Out::Snapshot(s) if s.log == "1" && !stopping => {
+                    stopping = true;
+                    h.engine.stop();
+                }
+                Out::Snapshot(s) if s.phase == PhaseView::Stopped => break,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("session stops");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    while let Ok(out) = h.out.try_recv() {
+        if let Out::Ended(reason) = out {
+            ended.push(reason);
+        }
+    }
+    assert_eq!(
+        started,
+        [(
+            mock_deriv::MASTER.to_string(),
+            mock_deriv::FOLLOWER.to_string()
+        )]
+    );
+    assert_eq!(outcomes, [(contract.to_string(), true)]);
+    assert_eq!(ended, [StopReason::User]);
+}
+
+#[tokio::test]
+async fn does_not_start_a_session_it_cannot_save() {
+    let (h, started) = launch(settings("1"), true).await;
+    assert!(matches!(started, Err(StartError::Storage(_))));
+    assert!(!h.engine.is_running());
 }

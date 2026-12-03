@@ -5,19 +5,23 @@ pub mod deriv;
 pub mod engine;
 mod events;
 mod logging;
+pub mod recovery;
 pub mod role;
 pub mod store;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use tauri::Manager;
 use tauri_specta::{Builder, Event, collect_commands, collect_events};
 
-use bridge::{MatchHistory, QuitFlags, TauriSink};
+use bridge::{QuitFlags, TauriSink};
 use connections::Connections;
 use deriv::limiter::{RateLimiter, TRADE_BUCKET_PER_MINUTE};
 use deriv::{DerivConfig, RestClient};
 use engine::runner::{EngineConfig, EngineHandle};
+use recovery::Recovery;
+use store::db::History;
 use store::secrets::KeyringStore;
 
 pub fn specta_builder() -> Builder<tauri::Wry> {
@@ -34,6 +38,7 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
             commands::stop_session,
             commands::engine_state,
             commands::match_history,
+            commands::export_csv,
             commands::active_symbols,
             commands::quit_now,
             commands::stop_and_quit,
@@ -68,6 +73,7 @@ pub fn run() {
             }
         }))
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_store::Builder::new().build())
         .invoke_handler(builder.invoke_handler())
         .on_window_event(|window, event| {
@@ -92,18 +98,36 @@ pub fn run() {
             if config.app_id.is_none() {
                 tracing::error!("built without DERIV_APP_ID; Deriv will reject every request");
             }
-            let history = MatchHistory::default();
+            let data_dir = app.path().app_data_dir()?;
+            std::fs::create_dir_all(&data_dir)?;
+            let history = History::open(&data_dir.join("history.sqlite3"))
+                .map_err(|e| format!("could not open the trade history database: {e}"))?;
+            let closed = history.close_unfinished_sessions(recovery::now_millis())?;
+            if closed > 0 {
+                tracing::info!(closed, "sessions left open by the last run marked as ended");
+            }
+
             let quit = Arc::new(QuitFlags::default());
             let sink = TauriSink {
                 app: app.handle().clone(),
                 history: history.clone(),
                 quit: quit.clone(),
+                session_id: None,
             };
             let limiter = Arc::new(RateLimiter::new(TRADE_BUCKET_PER_MINUTE));
             let engine = {
                 let _runtime = tauri::async_runtime::handle().inner().enter();
-                EngineHandle::spawn(Box::new(sink), limiter, EngineConfig::default())
+                EngineHandle::spawn(Box::new(sink), limiter.clone(), EngineConfig::default())
             };
+            let notify_app = app.handle().clone();
+            let recovery = Recovery::new(
+                history.clone(),
+                limiter,
+                Arc::new(move |record| {
+                    let _ = events::MatchChanged(record.clone()).emit(&notify_app);
+                }),
+                Duration::from_secs(30),
+            );
 
             app.manage(history);
             app.manage(quit);
@@ -112,6 +136,7 @@ pub fn run() {
                 RestClient::new(config),
                 Arc::new(KeyringStore::default()),
                 engine,
+                Arc::new(move |follower| recovery.on_follower_connected(follower)),
             ));
 
             let handle = app.handle().clone();
