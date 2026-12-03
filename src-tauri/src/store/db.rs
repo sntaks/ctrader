@@ -240,19 +240,10 @@ impl History {
         statement.query_map([], |row| row.get(0))?.collect()
     }
 
-    /// Every match, oldest first, as CSV. Returns the number of rows written.
+    /// Every match, oldest first, as CSV. Returns the number of rows written. The rows are read
+    /// first, so a slow destination never holds up the engine's writes.
     pub fn export_csv(&self, out: &mut impl Write) -> Result<usize, String> {
-        let conn = self.conn();
-        let mut statement = conn
-            .prepare(
-                "SELECT strftime('%Y-%m-%dT%H:%M:%SZ', m.matched_at / 1000, 'unixepoch'), m.session_id,
-                     s.follower_account, m.symbol, m.contract_type, m.pattern, m.log_snapshot, m.stake,
-                     m.status, m.profit, m.follower_contract_id, m.master_contract_id, m.message
-                 FROM match_events m JOIN sessions s ON s.id = m.session_id
-                 ORDER BY m.matched_at, m.id",
-            )
-            .map_err(|e| e.to_string())?;
-
+        let rows = self.export_rows().map_err(|e| e.to_string())?;
         let header = [
             "matched_at_utc",
             "session",
@@ -269,52 +260,48 @@ impl History {
             "message",
         ];
         writeln!(out, "{}", header.join(",")).map_err(|e| e.to_string())?;
-
-        let mut rows = statement.query([]).map_err(|e| e.to_string())?;
-        let mut count = 0;
-        while let Some(row) = rows.next().map_err(|e| e.to_string())? {
-            let text = |i: usize| -> String {
-                row.get::<_, Option<String>>(i)
-                    .ok()
-                    .flatten()
-                    .unwrap_or_default()
-            };
-            let fields = [
-                text(0),
-                row.get::<_, i64>(1)
-                    .map(|v| v.to_string())
-                    .unwrap_or_default(),
-                text(2),
-                text(3),
-                text(4),
-                text(5),
-                text(6),
-                row.get::<_, f64>(7)
-                    .map(|v| format!("{v:.2}"))
-                    .unwrap_or_default(),
-                text(8),
-                row.get::<_, Option<f64>>(9)
-                    .ok()
-                    .flatten()
-                    .map(|v| format!("{v:.2}"))
-                    .unwrap_or_default(),
-                text(10),
-                text(11),
-                text(12),
-            ];
-            // Numbers (stake, profit, session) are written as they are; text is quoted and defused.
-            let line: Vec<String> = fields
-                .iter()
-                .enumerate()
-                .map(|(i, field)| match i {
-                    1 | 7 | 9 => field.clone(),
-                    _ => csv_text(field),
-                })
-                .collect();
-            writeln!(out, "{}", line.join(",")).map_err(|e| e.to_string())?;
-            count += 1;
+        for row in &rows {
+            writeln!(out, "{}", row.join(",")).map_err(|e| e.to_string())?;
         }
-        Ok(count)
+        Ok(rows.len())
+    }
+
+    /// CSV fields per match: numbers (session, stake, profit) as they are, text quoted and defused.
+    fn export_rows(&self) -> rusqlite::Result<Vec<Vec<String>>> {
+        let conn = self.conn();
+        let mut statement = conn.prepare(
+            "SELECT strftime('%Y-%m-%dT%H:%M:%SZ', m.matched_at / 1000, 'unixepoch'), m.session_id,
+                 s.follower_account, m.symbol, m.contract_type, m.pattern, m.log_snapshot, m.stake,
+                 m.status, m.profit, m.follower_contract_id, m.master_contract_id, m.message
+             FROM match_events m JOIN sessions s ON s.id = m.session_id
+             ORDER BY m.matched_at, m.id",
+        )?;
+        statement
+            .query_map([], |row| {
+                let text = |i: usize| -> rusqlite::Result<String> {
+                    Ok(csv_text(
+                        &row.get::<_, Option<String>>(i)?.unwrap_or_default(),
+                    ))
+                };
+                Ok(vec![
+                    text(0)?,
+                    row.get::<_, i64>(1)?.to_string(),
+                    text(2)?,
+                    text(3)?,
+                    text(4)?,
+                    text(5)?,
+                    text(6)?,
+                    format!("{:.2}", row.get::<_, f64>(7)?),
+                    text(8)?,
+                    row.get::<_, Option<f64>>(9)?
+                        .map(|v| format!("{v:.2}"))
+                        .unwrap_or_default(),
+                    text(10)?,
+                    text(11)?,
+                    text(12)?,
+                ])
+            })?
+            .collect()
     }
 }
 

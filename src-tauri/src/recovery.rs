@@ -122,12 +122,29 @@ impl Recovery {
             for mut record in open {
                 let contract_id = record.follower_contract_id.clone().unwrap_or_default();
                 self.limiter.acquire().await;
-                let response = follower
+                let response = match follower
                     .request(
                         json!({"proposal_open_contract": 1, "contract_id": numeric(&contract_id)}),
                     )
                     .await
-                    .map_err(|e: DerivError| e.to_string())?;
+                {
+                    Ok(response) => response,
+                    Err(error @ (DerivError::Disconnected | DerivError::Timeout)) => {
+                        return Err(error.to_string());
+                    }
+                    // This contract cannot be read; the others still can.
+                    Err(error) => {
+                        tracing::warn!(match_id = %record.match_id, %contract_id, %error, "could not look up an unfinished trade");
+                        let message = format!(
+                            "Deriv could not show contract {contract_id}: {error} Check the follower account."
+                        );
+                        if record.message.as_deref() != Some(message.as_str()) {
+                            record.message = Some(message);
+                            self.save(&record)?;
+                        }
+                        continue;
+                    }
+                };
                 let contract = &response["proposal_open_contract"];
 
                 match contract_profit(contract) {

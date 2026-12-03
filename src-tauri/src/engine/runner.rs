@@ -26,6 +26,9 @@ use crate::role::Role;
 
 /// How far before a buy to look when searching for the contract it may have opened.
 const RECONCILE_SLACK_SECS: u64 = 10;
+/// A buy's contract starts within this long of the search's `since` (slack plus the request
+/// timeout, with room to spare). Anything later is another trade on the account.
+const BUY_WINDOW_SECS: u64 = 120;
 
 #[derive(Debug, Clone)]
 pub struct EngineConfig {
@@ -1104,7 +1107,7 @@ pub async fn find_bought_contract(
 }
 
 /// A portfolio or profit-table row that is the wanted contract: same symbol and type, bought at
-/// this stake, no earlier than the buy.
+/// this stake, bought around the time of the buy.
 fn is_bought_row(row: &Value, contract: &BoughtContract, since: u64) -> bool {
     let prefix = format!("{}_{}_", contract.contract_type, contract.symbol);
     let same_contract = match (
@@ -1118,7 +1121,8 @@ fn is_bought_row(row: &Value, contract: &BoughtContract, since: u64) -> bool {
             .as_str()
             .is_some_and(|code| code.starts_with(&prefix)),
     };
-    let recent = number(&row["purchase_time"]).is_none_or(|at| at >= since as f64);
+    let recent = number(&row["purchase_time"])
+        .is_none_or(|at| at >= since as f64 && at <= (since + BUY_WINDOW_SECS) as f64);
     let same_stake =
         number(&row["buy_price"]).is_none_or(|price| (price - contract.stake).abs() < 0.01);
 
@@ -1238,6 +1242,14 @@ mod tests {
                 100
             ),
             "another stake"
+        );
+        assert!(
+            !is_bought_row(
+                &json!({"contract_type": "DIGITEVEN", "underlying_symbol": "R_50", "purchase_time": 100 + BUY_WINDOW_SECS + 1}),
+                &o,
+                100
+            ),
+            "bought long after"
         );
     }
 

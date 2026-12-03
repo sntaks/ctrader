@@ -196,3 +196,25 @@ async fn leaves_trades_of_another_follower_account_alone() {
     assert_eq!(status_of(&history, "elsewhere").0, MatchStatus::BuySent);
     assert_eq!(mock.received_of("portfolio"), 0);
 }
+
+#[tokio::test]
+async fn a_contract_deriv_cannot_show_does_not_block_the_others() {
+    let mock = mock_deriv::start().await;
+    let settled = mock.follower_holds(contract(), 1.0);
+    mock.settle(settled, 0.95);
+    let history = history_with(
+        mock_deriv::FOLLOWER,
+        &[
+            record("missing", MatchStatus::Open, Some(999_999)),
+            record("settled", MatchStatus::Open, Some(settled)),
+        ],
+    );
+    let client = follower(&mock).await;
+
+    recovery(&history, Arc::default()).run(&client).await.unwrap();
+
+    assert_eq!(status_of(&history, "settled").0, MatchStatus::Won);
+    let missing = history.find_match("missing").unwrap().unwrap();
+    assert_eq!(missing.status, MatchStatus::Open);
+    assert!(missing.message.is_some_and(|m| m.contains("999999")));
+}
