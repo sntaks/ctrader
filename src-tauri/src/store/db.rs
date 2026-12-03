@@ -406,6 +406,7 @@ mod tests {
 
         let history = History::open(&path).unwrap();
         assert_eq!(history.recent_matches(10).unwrap().len(), 1);
+        drop(history); // Windows refuses to delete an open database
         std::fs::remove_dir_all(dir).unwrap();
     }
 
