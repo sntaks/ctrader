@@ -1,5 +1,6 @@
 <script lang="ts">
-  import type { Limits } from "../lib/bindings";
+  import { commands, type Limits } from "../lib/bindings";
+  import { errorMessage } from "../lib/connections.svelte";
   import { engine, stateLabel } from "../lib/engine.svelte";
   import { form } from "../lib/settings.svelte";
 
@@ -7,6 +8,35 @@
   const stats = $derived(snapshot.stats);
   const profit = $derived(stats.profit ?? 0);
   const limits = $derived<Limits | null>(form.settings?.limits ?? null);
+
+  let now = $state(Date.now());
+  let actionError = $state("");
+
+  $effect(() => {
+    if (snapshot.startedAt == null || !snapshot.running) return;
+    now = Date.now();
+    const timer = setInterval(() => (now = Date.now()), 1000);
+    return () => clearInterval(timer);
+  });
+
+  /** hh:mm:ss since the session started. */
+  const elapsed = $derived.by(() => {
+    if (snapshot.startedAt == null) return null;
+    const total = Math.max(0, Math.floor((now - snapshot.startedAt) / 1000));
+    return [Math.floor(total / 3600), Math.floor(total / 60) % 60, total % 60].map((n) => String(n).padStart(2, "0")).join(":");
+  });
+
+  const canPause = $derived(snapshot.state === "armed" || snapshot.state === "paused");
+
+  async function togglePause() {
+    actionError = "";
+    try {
+      if (snapshot.state === "paused") await commands.resume();
+      else await commands.pause();
+    } catch (e) {
+      actionError = errorMessage(e);
+    }
+  }
 
   const dot: Record<string, string> = {
     idle: "bg-muted",
@@ -37,20 +67,31 @@
       <span class="h-4 w-px bg-line"></span>
       <span class="truncate text-sm text-ink/80" title={snapshot.notice}>{snapshot.notice}</span>
     {/if}
+    {#if snapshot.running}
+      {#if elapsed}<span class="ml-auto text-sm text-muted" aria-label="Running time">{elapsed}</span>{/if}
+      {#if canPause}
+        <button class="btn {elapsed ? '' : 'ml-auto'}" onclick={togglePause}>{snapshot.state === "paused" ? "Resume" : "Pause"}</button>
+      {/if}
+    {/if}
   </div>
+  {#if actionError}<p class="error">{actionError}</p>{/if}
 
   <dl class="flex flex-wrap gap-x-8 gap-y-2">
-    {#each [["Matches", stats.matches], ["Won", stats.wins], ["Lost", stats.losses]] as [label, value] (label)}
+    {#each [["Trades", stats.trades], ["Won", stats.wins], ["Lost", stats.losses]] as [label, value] (label)}
       <div>
         <dt class="hint">{label}</dt>
         <dd class="text-xl font-medium">{value}</dd>
       </div>
     {/each}
     <div>
-      <dt class="hint">Net</dt>
+      <dt class="hint">Profit</dt>
       <dd class="text-xl font-medium {profit > 0 ? 'text-win' : profit < 0 ? 'text-loss' : ''}">
         {profit > 0 ? "+" : ""}{profit.toFixed(2)}
       </dd>
+    </div>
+    <div>
+      <dt class="hint">Open</dt>
+      <dd class="text-xl font-medium">{snapshot.openCount}/{snapshot.maxOpen}</dd>
     </div>
   </dl>
 

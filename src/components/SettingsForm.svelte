@@ -26,6 +26,17 @@
     ["stopLoss", "Stop loss", "0.01"],
   ] as const;
 
+  /** Martingale or compound need one open trade at a time. */
+  const needsWaitFinish = $derived(!!s && ((s.stake.multiplier ?? 0) > 1 || s.stake.maxCompound > 0));
+  $effect(() => {
+    if (s && needsWaitFinish && s.followMode !== "waitFinish") s.followMode = "waitFinish";
+  });
+
+  const followModes = [
+    ["waitFinish", "Wait Finish"],
+    ["justFollow", "Just Follow"],
+  ] as const;
+
   function toggleType(group: TradeTypeGroup) {
     if (!s) return;
     const types = s.filter.tradeTypes;
@@ -46,20 +57,38 @@
 
     <fieldset disabled={running} class="contents">
       <Group title="Pattern and stake">
-        <label class="block space-y-1">
-          <span class="text-sm">Pattern</span>
+        <div class="space-y-1">
+          <div class="flex items-center gap-2">
+            <label class="flex items-center gap-2 text-sm">
+              <input type="checkbox" role="switch" bind:checked={s.patternEnabled} />
+              Pattern
+            </label>
+            <details class="relative ml-auto">
+              <summary
+                class="flex size-5 cursor-pointer list-none items-center justify-center rounded-full border border-line text-xs text-muted select-none hover:text-ink"
+                aria-label="About the pattern"
+              >
+                ?
+              </summary>
+              <p class="absolute right-0 z-10 mt-1 w-64 rounded-md border border-line bg-raised p-3 text-xs text-ink shadow-lg">
+                The pattern is matched against the end of the master's win/loss log (1 = win, 0 = loss). Use 000 to wait for three losses in a row.
+              </p>
+            </details>
+          </div>
           <input
-            class="field text-lg font-semibold tracking-[0.3em]"
+            class="field text-lg font-semibold tracking-[0.3em] disabled:opacity-40"
+            aria-label="Pattern"
             maxlength="20"
             spellcheck="false"
             autocomplete="off"
             inputmode="numeric"
+            disabled={!s.patternEnabled}
             bind:value={s.pattern}
           />
           <span class={fieldError("pattern") ? "error" : "hint"}>
             {fieldError("pattern") ?? "1 = master win, 0 = master loss. Copies the master's next trade when its latest results end with this."}
           </span>
-        </label>
+        </div>
 
         <div class="grid grid-cols-2 gap-3">
           <label class="block space-y-1">
@@ -78,6 +107,32 @@
           <input type="checkbox" bind:checked={s.stake.followMasterStake} />
           Use the master's stake
         </label>
+      </Group>
+
+      <Group title="Follow mode">
+        <div class="grid grid-cols-2 gap-1 rounded-md border border-line p-0.5" role="group" aria-label="Follow mode">
+          {#each followModes as [mode, label] (mode)}
+            <button
+              type="button"
+              class="rounded px-2 py-1 text-sm disabled:opacity-40 {s.followMode === mode ? 'bg-line font-semibold text-ink' : 'text-muted hover:text-ink'}"
+              aria-pressed={s.followMode === mode}
+              disabled={mode === "justFollow" && needsWaitFinish}
+              onclick={() => (s.followMode = mode)}
+            >
+              {label}
+            </button>
+          {/each}
+        </div>
+        {#if s.followMode === "justFollow"}
+          <label class="block space-y-1">
+            <span class="text-sm">Max open trades</span>
+            <input class="field" type="number" min="1" max="10" step="1" bind:value={s.maxOpenTrades} />
+          </label>
+        {/if}
+        {#if needsWaitFinish}
+          <p class="hint">Martingale and compound need Wait Finish (one open trade).</p>
+        {/if}
+        {#if fieldError("followMode")}<p class="error">{fieldError("followMode")}</p>{/if}
       </Group>
 
       <Group title="Stake progression" open={false}>
