@@ -6,11 +6,21 @@
   const MAX_TILES = 60;
 
   const snapshot = $derived(engine.snapshot);
-  const pattern = $derived((snapshot.pattern ?? form.settings?.pattern ?? "").split(""));
+  /** No pattern while copying every master trade: no progress line, no highlight. */
+  const activePattern = $derived(
+    snapshot.running
+      ? snapshot.patternEnabled
+        ? snapshot.pattern
+        : null
+      : form.settings?.patternEnabled
+        ? form.settings.pattern
+        : null,
+  );
+  const pattern = $derived((activePattern ?? "").split(""));
   const log = $derived(snapshot.log.split("").filter(Boolean));
   const shown = $derived(log.slice(-MAX_TILES));
   const offset = $derived(log.length - shown.length);
-  const progress = $derived(snapshot.pattern ? snapshot.progress : 0);
+  const progress = $derived(snapshot.running && activePattern ? snapshot.progress : 0);
   /** Outcomes the pattern still needs, drawn as empty slots after the newest result. */
   const needed = $derived(pattern.slice(progress));
   const matched = $derived(pattern.length > 0 && progress === pattern.length);
@@ -60,7 +70,7 @@
         </span>
       {/each}
       {#each needed as digit, i (`next-${i}`)}
-        <span class="flex h-10 w-8 shrink-0 items-center justify-center border-l border-dashed border-line bg-raised font-mono text-sm text-muted/60 first:border-l-0">
+        <span class="flex h-10 w-8 shrink-0 items-center justify-center border-l border-dashed border-line bg-raised font-mono text-sm text-muted first:border-l-0">
           {digit}
         </span>
       {/each}
