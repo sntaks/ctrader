@@ -1,5 +1,6 @@
 //! Engine output to the UI and the history database.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -9,7 +10,7 @@ use tauri_specta::Event;
 use crate::engine::outcomes::Outcome;
 use crate::engine::runner::{EngineSink, EngineSnapshot, MatchRecord, SessionStart};
 use crate::engine::session::StopReason;
-use crate::events::{EngineChanged, MatchChanged};
+use crate::events::{EngineChanged, MatchChanged, SessionStopped};
 use crate::recovery::now_millis;
 use crate::store::db::History;
 
@@ -28,11 +29,23 @@ pub struct TauriSink {
     pub quit: Arc<QuitFlags>,
     /// The session being recorded. Kept after it ends, so a late update still finds its session.
     pub session_id: Option<i64>,
+    /// Set when the session ends; announced with the final snapshot, which carries the final stats.
+    pub stopped: Option<StopReason>,
 }
 
 impl EngineSink for TauriSink {
     fn snapshot(&mut self, snapshot: &EngineSnapshot) {
         let _ = EngineChanged(snapshot.clone()).emit(&self.app);
+        if !snapshot.running
+            && let Some(reason) = self.stopped.take()
+            && reason != StopReason::User
+        {
+            let _ = SessionStopped {
+                reason,
+                stats: snapshot.stats.clone(),
+            }
+            .emit(&self.app);
+        }
         if !snapshot.running && self.quit.quit_when_idle.load(Ordering::SeqCst) {
             tracing::info!("session finished; closing as asked");
             self.app.exit(0);
@@ -49,6 +62,7 @@ impl EngineSink for TauriSink {
     }
 
     fn session_ended(&mut self, reason: StopReason) {
+        self.stopped = Some(reason);
         if let Some(id) = self.session_id
             && let Err(error) = self.history.end_session(id, reason, now_millis())
         {
@@ -71,5 +85,14 @@ impl EngineSink for TauriSink {
             .map_err(|e| e.to_string())?;
         let _ = MatchChanged(record.clone()).emit(&self.app);
         Ok(())
+    }
+
+    fn known_contracts(&mut self) -> HashSet<String> {
+        self.history
+            .known_follower_contracts()
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, "could not read the follower contracts already tied to matches");
+                HashSet::new()
+            })
     }
 }

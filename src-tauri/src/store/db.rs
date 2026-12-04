@@ -7,6 +7,8 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
+use serde::Serialize;
+use specta::Type;
 
 use crate::engine::outcomes::Outcome;
 use crate::engine::runner::{MatchRecord, MatchStatus, SessionStart};
@@ -54,14 +56,54 @@ const MIGRATIONS: &[&str] = &[
         updated_at INTEGER NOT NULL
     );
     CREATE INDEX match_events_matched_at ON match_events(matched_at);",
+    // v2
+    "ALTER TABLE match_events ADD COLUMN payout REAL;
+    ALTER TABLE match_events ADD COLUMN duration INTEGER;
+    ALTER TABLE match_events ADD COLUMN duration_unit TEXT;
+    ALTER TABLE match_events ADD COLUMN barrier TEXT;
+    ALTER TABLE match_events ADD COLUMN longcode TEXT;",
 ];
 
 /// Read from `match_events m`.
 const MATCH_COLUMNS: &str = "m.match_id, m.matched_at, m.master_contract_id, m.symbol, m.contract_type, \
-     m.log_snapshot, m.pattern, m.stake, m.status, m.follower_contract_id, m.profit, m.message";
+     m.log_snapshot, m.pattern, m.stake, m.status, m.follower_contract_id, m.profit, m.message, \
+     m.payout, m.duration, m.duration_unit, m.barrier, m.longcode";
 
 /// Unfinished statuses: the trade may still be open on Deriv.
 const UNSETTLED: &str = "('buySent', 'buyUnknown', 'open')";
+
+const DAY_MS: i64 = 86_400_000;
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct PeriodStats {
+    pub trades: u32,
+    pub wins: u32,
+    pub losses: u32,
+    pub profit: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionRow {
+    /// A number, not `i64`: specta refuses BigInt types.
+    pub id: f64,
+    pub started_at: f64,
+    pub ended_at: Option<f64>,
+    pub stop_reason: Option<String>,
+    pub trades: u32,
+    pub profit: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct DashboardSummary {
+    /// The currency of the account's latest session; `None` before its first session.
+    pub currency: Option<String>,
+    pub today: PeriodStats,
+    pub all_time: PeriodStats,
+    pub recent_sessions: Vec<SessionRow>,
+}
 
 #[derive(Clone)]
 pub struct History(Arc<Mutex<Connection>>);
@@ -132,6 +174,69 @@ impl History {
         Ok(())
     }
 
+    /// One follower account's won and lost copies, so demo and real money never mix. "Today" is
+    /// the GMT day containing `now_ms`.
+    pub fn summary(
+        &self,
+        follower_account: &str,
+        now_ms: i64,
+        recent: usize,
+    ) -> rusqlite::Result<DashboardSummary> {
+        let conn = self.conn();
+        let day_start = now_ms.div_euclid(DAY_MS) * DAY_MS;
+        let period = |since: i64| -> rusqlite::Result<PeriodStats> {
+            conn.query_row(
+                "SELECT COUNT(*), COALESCE(SUM(m.status = 'won'), 0), COALESCE(SUM(m.status = 'lost'), 0),
+                        COALESCE(SUM(m.profit), 0.0)
+                 FROM match_events m JOIN sessions s ON s.id = m.session_id
+                 WHERE s.follower_account = ?2 AND m.status IN ('won', 'lost') AND m.matched_at >= ?1",
+                params![since, follower_account],
+                |row| {
+                    Ok(PeriodStats {
+                        trades: row.get(0)?,
+                        wins: row.get(1)?,
+                        losses: row.get(2)?,
+                        profit: row.get(3)?,
+                    })
+                },
+            )
+        };
+        let mut statement = conn.prepare(
+            "SELECT s.id, s.started_at, s.ended_at, s.stop_reason,
+                    COUNT(m.id), COALESCE(SUM(m.profit), 0.0)
+             FROM sessions s
+             LEFT JOIN match_events m ON m.session_id = s.id AND m.status IN ('won', 'lost')
+             WHERE s.follower_account = ?2
+             GROUP BY s.id ORDER BY s.started_at DESC, s.id DESC LIMIT ?1",
+        )?;
+        let recent_sessions = statement
+            .query_map(params![recent as i64, follower_account], |row| {
+                Ok(SessionRow {
+                    id: row.get::<_, i64>(0)? as f64,
+                    started_at: row.get::<_, i64>(1)? as f64,
+                    ended_at: row.get::<_, Option<i64>>(2)?.map(|v| v as f64),
+                    stop_reason: row.get(3)?,
+                    trades: row.get(4)?,
+                    profit: row.get(5)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let currency = conn
+            .query_row(
+                "SELECT currency FROM sessions WHERE follower_account = ?1
+                 ORDER BY started_at DESC, id DESC LIMIT 1",
+                [follower_account],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(DashboardSummary {
+            currency,
+            today: period(day_start)?,
+            all_time: period(i64::MIN)?,
+            recent_sessions,
+        })
+    }
+
     pub fn record_outcome(
         &self,
         session_id: i64,
@@ -154,14 +259,20 @@ impl History {
     ) -> rusqlite::Result<()> {
         self.conn().execute(
             "INSERT INTO match_events (match_id, session_id, matched_at, master_contract_id, symbol, contract_type,
-                 log_snapshot, pattern, stake, status, follower_contract_id, profit, message, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                 log_snapshot, pattern, stake, status, follower_contract_id, profit, message, updated_at,
+                 payout, duration, duration_unit, barrier, longcode)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
              ON CONFLICT (match_id) DO UPDATE SET
                  status = excluded.status,
                  follower_contract_id = excluded.follower_contract_id,
                  profit = excluded.profit,
                  message = excluded.message,
-                 updated_at = excluded.updated_at",
+                 updated_at = excluded.updated_at,
+                 payout = excluded.payout,
+                 duration = excluded.duration,
+                 duration_unit = excluded.duration_unit,
+                 barrier = excluded.barrier,
+                 longcode = excluded.longcode",
             params![
                 record.match_id,
                 session_id,
@@ -176,7 +287,12 @@ impl History {
                 record.follower_contract_id,
                 record.profit,
                 record.message,
-                now_ms
+                now_ms,
+                record.payout,
+                record.duration,
+                record.duration_unit,
+                record.barrier,
+                record.longcode
             ],
         )?;
         Ok(())
@@ -185,7 +301,8 @@ impl History {
     /// Update a match found again after a restart. Never inserts.
     pub fn update_match(&self, record: &MatchRecord, now_ms: i64) -> rusqlite::Result<()> {
         self.conn().execute(
-            "UPDATE match_events SET status = ?1, follower_contract_id = ?2, profit = ?3, message = ?4, updated_at = ?5
+            "UPDATE match_events SET status = ?1, follower_contract_id = ?2, profit = ?3, message = ?4, updated_at = ?5,
+                 payout = ?7, duration = ?8, duration_unit = ?9, barrier = ?10, longcode = ?11
              WHERE match_id = ?6",
             params![
                 enum_text(&record.status),
@@ -193,7 +310,12 @@ impl History {
                 record.profit,
                 record.message,
                 now_ms,
-                record.match_id
+                record.match_id,
+                record.payout,
+                record.duration,
+                record.duration_unit,
+                record.barrier,
+                record.longcode
             ],
         )?;
         Ok(())
@@ -332,6 +454,11 @@ fn match_record(row: &Row) -> rusqlite::Result<MatchRecord> {
         follower_contract_id: row.get(9)?,
         profit: row.get(10)?,
         message: row.get(11)?,
+        payout: row.get(12)?,
+        duration: row.get(13)?,
+        duration_unit: row.get(14)?,
+        barrier: row.get(15)?,
+        longcode: row.get(16)?,
     })
 }
 
@@ -388,7 +515,144 @@ mod tests {
             follower_contract_id: None,
             profit: None,
             message: None,
+            payout: None,
+            duration: None,
+            duration_unit: None,
+            barrier: None,
+            longcode: None,
         }
+    }
+
+    #[test]
+    fn summary_counts_today_in_gmt() {
+        let history = History::open_in_memory().unwrap();
+        let id = history.start_session(&start("F1"), 0).unwrap();
+        let now = 3 * DAY_MS + 12 * 3_600_000;
+        let mut yesterday = record("yesterday", MatchStatus::Won);
+        yesterday.matched_at = (3 * DAY_MS - 60_000) as f64;
+        yesterday.profit = Some(0.9);
+        let mut today = record("today", MatchStatus::Lost);
+        today.matched_at = (3 * DAY_MS + 60_000) as f64;
+        today.profit = Some(-1.0);
+        let mut open = record("open", MatchStatus::Open);
+        open.matched_at = (3 * DAY_MS + 120_000) as f64;
+        for r in [&yesterday, &today, &open] {
+            history.upsert_match(id, r, now).unwrap();
+        }
+
+        let summary = history.summary("F1", now, 10).unwrap();
+        assert_eq!(summary.today.trades, 1);
+        assert_eq!(summary.today.losses, 1);
+        assert_eq!(summary.all_time.trades, 2);
+        assert_eq!(summary.all_time.wins, 1);
+        assert!((summary.all_time.profit - -0.1).abs() < 1e-9);
+        assert_eq!(summary.recent_sessions.len(), 1);
+        assert_eq!(summary.recent_sessions[0].trades, 2);
+    }
+
+    #[test]
+    fn summary_covers_only_the_chosen_follower_account() {
+        let history = History::open_in_memory().unwrap();
+        let first = history.start_session(&start("F1"), 1_000).unwrap();
+        let idle = history.start_session(&start("F1"), 2_000).unwrap();
+        let latest = history.start_session(&start("F1"), 3_000).unwrap();
+        let mut demo = start("F2");
+        demo.currency = "EUR".into();
+        let other = history.start_session(&demo, 4_000).unwrap();
+        let settled = |id: &str, status, profit| {
+            let mut r = record(id, status);
+            r.profit = Some(profit);
+            r
+        };
+        history
+            .upsert_match(first, &settled("a", MatchStatus::Won, 0.9), 1)
+            .unwrap();
+        history
+            .upsert_match(latest, &settled("b", MatchStatus::Lost, -1.0), 1)
+            .unwrap();
+        history
+            .upsert_match(other, &settled("demo", MatchStatus::Won, 50.0), 1)
+            .unwrap();
+
+        let summary = history.summary("F1", 0, 2).unwrap();
+        assert_eq!(summary.currency.as_deref(), Some("USD"));
+        assert_eq!(
+            (summary.all_time.trades, summary.all_time.wins, summary.all_time.losses),
+            (2, 1, 1)
+        );
+        assert!((summary.all_time.profit - -0.1).abs() < 1e-9);
+        assert_eq!(summary.today, summary.all_time, "all matched on day 0");
+        let recent: Vec<(f64, u32)> = summary
+            .recent_sessions
+            .iter()
+            .map(|s| (s.id, s.trades))
+            .collect();
+        assert_eq!(
+            recent,
+            [(latest as f64, 1), (idle as f64, 0)],
+            "newest first, zero-trade sessions kept, limited"
+        );
+
+        let other_account = history.summary("F2", 0, 10).unwrap();
+        assert_eq!(other_account.currency.as_deref(), Some("EUR"));
+        assert_eq!(other_account.all_time.profit, 50.0);
+        assert_eq!(other_account.recent_sessions.len(), 1);
+
+        let unknown = history.summary("NONE", 0, 10).unwrap();
+        assert_eq!(unknown.currency, None);
+        assert_eq!(unknown.all_time, PeriodStats::default());
+        assert!(unknown.recent_sessions.is_empty());
+    }
+
+    #[test]
+    fn migrates_v1_rows() {
+        let dir = std::env::temp_dir().join(format!("dct-db-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("history.sqlite3");
+
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(MIGRATIONS[0]).unwrap();
+        conn.pragma_update(None, "user_version", 1).unwrap();
+        conn.execute(
+            "INSERT INTO sessions (id, started_at, pattern, master_account, follower_account, currency, settings_json)
+             VALUES (1, 1, '10', 'M', 'F1', 'USD', '{}')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO match_events (match_id, session_id, matched_at, master_contract_id, symbol, contract_type,
+                 log_snapshot, pattern, stake, status, updated_at)
+             VALUES ('old', 1, 1000, '1', 'R_100', 'CALL', '10', '10', 1.0, 'won', 1)",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let history = History::open(&path).unwrap();
+        let version: i64 = history
+            .conn()
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 2);
+        let old = history.find_match("old").unwrap().unwrap();
+        assert_eq!(old.payout, None);
+        assert_eq!(old.longcode, None);
+        drop(history);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn round_trips_trade_details() {
+        let history = History::open_in_memory().unwrap();
+        let session = history.start_session(&start("F1"), 1).unwrap();
+        let mut full = record("a", MatchStatus::Open);
+        full.payout = Some(1.95);
+        full.duration = Some(5);
+        full.duration_unit = Some("t".into());
+        full.barrier = Some("+0.10".into());
+        full.longcode = Some("Win payout if ...".into());
+        history.upsert_match(session, &full, 1).unwrap();
+        assert_eq!(history.find_match("a").unwrap().unwrap(), full);
     }
 
     #[test]

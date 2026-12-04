@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use specta::Type;
 
 use crate::engine::runner::{EngineSnapshot, MatchRecord};
+use crate::engine::session::{StopReason, Stats};
 use crate::role::Role;
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Type)]
@@ -56,3 +57,10 @@ pub struct MatchChanged(pub MatchRecord);
 /// The window was asked to close while a session runs; the UI asks what to do.
 #[derive(Debug, Clone, Serialize, Type, tauri_specta::Event)]
 pub struct CloseBlocked;
+
+/// A session ended for any reason but the user stopping it.
+#[derive(Debug, Clone, Serialize, Type, tauri_specta::Event)]
+pub struct SessionStopped {
+    pub reason: StopReason,
+    pub stats: Stats,
+}

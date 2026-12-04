@@ -1,4 +1,4 @@
-# Deriv Copy Trader
+# Shadowtrade
 
 Tauri 2 + Rust desktop app that copies a master Deriv account's next trade to a follower account when the master's win/loss log matches a pattern. See `docs/PLAN.md`.
 

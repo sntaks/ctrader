@@ -3,12 +3,16 @@ import { errorMessage } from "./connections.svelte";
 
 const idle: EngineSnapshot = {
   running: false,
-  phase: "idle",
+  state: "idle",
   stopReason: null,
   pattern: null,
+  patternEnabled: false,
   log: "",
   progress: 0,
   stats: { matches: 0, trades: 0, wins: 0, losses: 0, profit: 0 },
+  openCount: 0,
+  maxOpen: 0,
+  startedAt: null,
   notice: null,
 };
 
@@ -35,16 +39,15 @@ export async function watchEngine() {
   }
 }
 
-export const phaseLabel: Record<EngineSnapshot["phase"], string> = {
+export const stateLabel: Record<EngineSnapshot["state"], string> = {
   idle: "Not running",
   armed: "Watching the master",
-  buySent: "Buying the copy",
-  buyUnknown: "Checking an unconfirmed buy",
-  open: "Follower trade open",
+  paused: "Paused",
+  stopping: "Finishing open trades",
   stopped: "Stopped",
 };
 
 /** A follower trade is in flight: stopping or closing has to wait for it. */
 export function tradeInFlight(snapshot: EngineSnapshot) {
-  return snapshot.phase === "open" || snapshot.phase === "buySent" || snapshot.phase === "buyUnknown";
+  return snapshot.running && snapshot.openCount > 0;
 }

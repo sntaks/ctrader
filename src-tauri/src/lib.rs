@@ -19,6 +19,7 @@ use bridge::{QuitFlags, TauriSink};
 use connections::Connections;
 use deriv::limiter::{RateLimiter, TRADE_BUCKET_PER_MINUTE};
 use deriv::{DerivConfig, RestClient};
+use engine::claims::Claims;
 use engine::runner::{EngineConfig, EngineHandle};
 use recovery::Recovery;
 use store::db::History;
@@ -36,6 +37,9 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
             commands::load_settings,
             commands::start_session,
             commands::stop_session,
+            commands::pause,
+            commands::resume,
+            commands::dashboard_summary,
             commands::engine_state,
             commands::match_history,
             commands::export_csv,
@@ -48,6 +52,7 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
             events::EngineChanged,
             events::MatchChanged,
             events::CloseBlocked,
+            events::SessionStopped,
         ])
 }
 
@@ -113,16 +118,24 @@ pub fn run() {
                 history: history.clone(),
                 quit: quit.clone(),
                 session_id: None,
+                stopped: None,
             };
             let limiter = Arc::new(RateLimiter::new(TRADE_BUCKET_PER_MINUTE));
+            let claims = Claims::default();
             let engine = {
                 let _runtime = tauri::async_runtime::handle().inner().enter();
-                EngineHandle::spawn(Box::new(sink), limiter.clone(), EngineConfig::default())
+                EngineHandle::spawn(
+                    Box::new(sink),
+                    limiter.clone(),
+                    claims.clone(),
+                    EngineConfig::default(),
+                )
             };
             let notify_app = app.handle().clone();
             let recovery = Recovery::new(
                 history.clone(),
                 limiter,
+                claims,
                 Arc::new(move |record| {
                     let _ = events::MatchChanged(record.clone()).emit(&notify_app);
                 }),

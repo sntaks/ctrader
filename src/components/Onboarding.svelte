@@ -28,7 +28,7 @@
 
 <dialog
   bind:this={dialog}
-  class="m-auto w-[30rem] rounded-lg border border-line bg-canvas p-6 text-ink shadow-2xl backdrop:bg-black/50"
+  class="dialog w-[30rem]"
   aria-labelledby="onboarding-title"
 >
   <p class="hint">Step {step} of 3</p>
@@ -52,7 +52,7 @@
       </p>
     {:else if form.settings}
       <input
-        class="field text-lg font-semibold tracking-[0.3em]"
+        class="field font-mono text-lg tracking-[0.3em]"
         maxlength="20"
         aria-label="Pattern"
         bind:value={form.settings.pattern}
@@ -65,7 +65,7 @@
     {#if step < 3}
       <button class="btn" disabled={!hasToken} onclick={() => step++}>Next</button>
     {:else}
-      <button class="rounded-md bg-win px-4 py-1.5 text-sm font-semibold text-white" onclick={finish}>Done</button>
+      <button class="rounded-[3px] bg-match px-4 py-1.5 text-sm font-semibold text-knockout hover:brightness-110" onclick={finish}>Done</button>
     {/if}
   </div>
 </dialog>

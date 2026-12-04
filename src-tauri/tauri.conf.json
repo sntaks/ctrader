@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Deriv Copy Trader",
+  "productName": "Shadowtrade",
   "version": "0.1.0",
   "identifier": "com.sntaks.derivcopytrader",
   "build": {
@@ -13,7 +13,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "Deriv Copy Trader",
+        "title": "Shadowtrade",
         "width": 1280,
         "height": 800,
         "minWidth": 960,
@@ -37,6 +37,9 @@
     "shortDescription": "Pattern-based Deriv copy trader",
     "category": "Finance",
     "windows": {
+      "wix": {
+        "upgradeCode": "1a798995-d01b-55bd-8c17-5e900d94dc40"
+      },
       "webviewInstallMode": {
         "type": "downloadBootstrapper"
       }

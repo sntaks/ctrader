@@ -2,34 +2,43 @@
 
 @custom-variant dark (&:where(.dark, .dark *));
 
-/* Light */
+/*
+  Shadowtrade: a calm trading ledger. Ink on paper (light), graphite (dark),
+  one cobalt accent (`match`). Win and loss are quiet semantic hues, never fills.
+  Token names avoid Tailwind utility keywords (base, xs, sm, lg, xl, left, none…).
+*/
+
+/* Light: ink on paper */
 :root {
-  --c-base: #f3f5f8;
-  --c-raised: #ffffff;
-  --c-line: #d7dee7;
-  --c-text: #17202b;
-  --c-muted: #5a6878;
-  --c-win: #1f8a63;
-  --c-loss: #c8463a;
-  --c-match: #b7860f;
+  --c-base: #f5f4ef;
+  --c-raised: #fdfcf9;
+  --c-line: #dcd9cf;
+  --c-text: #1c1e23;
+  --c-muted: #5f626a;
+  --c-win: #1d7350;
+  --c-loss: #b13a2b;
+  --c-match: #2a50c0;
+  --c-knockout: #ffffff;
   color-scheme: light;
 }
 
-/* Dark (default) */
+/* Dark (default): graphite */
 .dark {
-  --c-base: #121a24;
-  --c-raised: #1a2532;
-  --c-line: #2a3747;
-  --c-text: #e6edf3;
-  --c-muted: #8b9bae;
-  --c-win: #2fa67a;
-  --c-loss: #d9574a;
-  --c-match: #e3b341;
+  --c-base: #1b1c1f;
+  --c-raised: #232428;
+  --c-line: #36383e;
+  --c-text: #e8e6e1;
+  --c-muted: #9c9ea5;
+  --c-win: #5bb58f;
+  --c-loss: #e27a68;
+  --c-match: #8ea8ff;
+  --c-knockout: #15161a;
   color-scheme: dark;
 }
 
 @theme inline {
   --font-sans: "IBM Plex Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, "SFMono-Regular", Menlo, monospace;
   --color-canvas: var(--c-base);
   --color-raised: var(--c-raised);
   --color-line: var(--c-line);
@@ -38,6 +47,7 @@
   --color-win: var(--c-win);
   --color-loss: var(--c-loss);
   --color-match: var(--c-match);
+  --color-knockout: var(--c-knockout);
 }
 
 html,
@@ -51,12 +61,23 @@ body {
 }
 
 input[type="checkbox"] {
-  accent-color: var(--c-win);
+  accent-color: var(--c-match);
 }
 
 body {
   @apply bg-canvas font-sans text-[14px] leading-normal text-ink antialiased;
   font-variant-numeric: tabular-nums;
+  caret-color: var(--c-match);
+  scrollbar-color: var(--c-line) transparent;
+}
+
+.font-mono {
+  font-variant-numeric: tabular-nums slashed-zero;
+}
+
+::selection {
+  background: color-mix(in oklab, var(--c-match) 28%, transparent);
+  color: var(--c-text);
 }
 
 :focus-visible {
@@ -66,16 +87,19 @@ body {
 
 @layer components {
   .field {
-    @apply w-full rounded-md border border-line bg-raised px-2.5 py-1.5 text-ink placeholder:text-muted disabled:opacity-60;
+    @apply w-full rounded-[3px] border border-line bg-raised px-2.5 py-1.5 text-ink transition-colors placeholder:text-muted hover:border-muted/60 focus-visible:border-match disabled:opacity-60;
   }
   .btn {
-    @apply rounded-md border border-line px-3 py-1.5 text-sm font-medium hover:border-muted disabled:opacity-50;
+    @apply rounded-[3px] border border-line bg-raised px-3 py-1.5 text-sm font-medium transition-colors hover:border-muted disabled:opacity-50 disabled:hover:border-line;
   }
   .hint {
     @apply text-xs text-muted;
   }
   .error {
     @apply text-xs text-loss;
+  }
+  .dialog {
+    @apply m-auto rounded-md border border-line bg-raised p-6 text-ink shadow-[0_12px_32px_-8px_rgb(0_0_0/0.35)] backdrop:bg-black/45;
   }
 }
 

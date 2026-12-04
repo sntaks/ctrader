@@ -15,6 +15,9 @@ export const commands = {
 	loadSettings: (options?: InvokeOptions) => __TAURI_INVOKE<SessionSettings_Serialize>("load_settings", undefined, options),
 	startSession: (settings: SessionSettings_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<null>("start_session", { settings }, options),
 	stopSession: (options?: InvokeOptions) => __TAURI_INVOKE<void>("stop_session", undefined, options),
+	pause: (options?: InvokeOptions) => __TAURI_INVOKE<null>("pause", undefined, options),
+	resume: (options?: InvokeOptions) => __TAURI_INVOKE<null>("resume", undefined, options),
+	dashboardSummary: (followerAccount: string, options?: InvokeOptions) => __TAURI_INVOKE<DashboardSummary_Serialize>("dashboard_summary", { followerAccount }, options),
 	engineState: (options?: InvokeOptions) => __TAURI_INVOKE<EngineSnapshot_Serialize | null>("engine_state", undefined, options),
 	matchHistory: (options?: InvokeOptions) => __TAURI_INVOKE<MatchRecord_Serialize[]>("match_history", undefined, options),
 	/**  Ask where to save, then write every copied trade there. `None` when the user cancels. */
@@ -33,6 +36,7 @@ export const events = {
 	connectionChanged: makeEvent<ConnectionChanged_Serialize, ConnectionChanged_Deserialize>("connection-changed"),
 	engineChanged: makeEvent<EngineChanged_Serialize, EngineChanged_Deserialize>("engine-changed"),
 	matchChanged: makeEvent<MatchChanged_Serialize, MatchChanged_Deserialize>("match-changed"),
+	sessionStopped: makeEvent<SessionStopped, SessionStopped>("session-stopped"),
 };
 
 /* Types */
@@ -94,6 +98,24 @@ export type ConnectionState_Serialize = {
 
 export type ConnectionStatus = "noToken" | "noAccount" | "connecting" | "connected" | "reconnecting" | "failed";
 
+export type DashboardSummary = DashboardSummary_Serialize | DashboardSummary_Deserialize;
+
+export type DashboardSummary_Deserialize = {
+	/**  The currency of the account's latest session; `None` before its first session. */
+	currency?: string | null,
+	today: PeriodStats,
+	allTime: PeriodStats,
+	recentSessions: SessionRow_Deserialize[],
+};
+
+export type DashboardSummary_Serialize = {
+	/**  The currency of the account's latest session; `None` before its first session. */
+	currency: string | null,
+	today: PeriodStats,
+	allTime: PeriodStats,
+	recentSessions: SessionRow_Serialize[],
+};
+
 export type EngineChanged = EngineChanged_Serialize | EngineChanged_Deserialize;
 
 export type EngineChanged_Deserialize = EngineSnapshot_Deserialize;
@@ -104,25 +126,37 @@ export type EngineSnapshot = EngineSnapshot_Serialize | EngineSnapshot_Deseriali
 
 export type EngineSnapshot_Deserialize = {
 	running: boolean,
-	phase: PhaseView,
+	state: SessionStateView,
 	stopReason?: StopReason | null,
 	pattern?: string | null,
+	patternEnabled: boolean,
 	log: string,
 	/**  How much of the pattern the log has built (for highlighting). */
 	progress: number,
 	stats: Stats,
+	/**  Follower copies not settled yet (bought, being bought or being checked). */
+	openCount: number,
+	maxOpen: number,
+	/**  Unix milliseconds. */
+	startedAt?: number | null,
 	notice?: string | null,
 };
 
 export type EngineSnapshot_Serialize = {
 	running: boolean,
-	phase: PhaseView,
+	state: SessionStateView,
 	stopReason: StopReason | null,
 	pattern: string | null,
+	patternEnabled: boolean,
 	log: string,
 	/**  How much of the pattern the log has built (for highlighting). */
 	progress: number,
 	stats: Stats,
+	/**  Follower copies not settled yet (bought, being bought or being checked). */
+	openCount: number,
+	maxOpen: number,
+	/**  Unix milliseconds. */
+	startedAt: number | null,
 	notice: string | null,
 };
 
@@ -130,6 +164,9 @@ export type FieldError = {
 	field: string,
 	message: string,
 };
+
+/**  Wait Finish: one follower trade at a time. Just Follow: copy every match, up to a cap. */
+export type FollowMode = "waitFinish" | "justFollow";
 
 export type Limits = Limits_Serialize | Limits_Deserialize;
 
@@ -171,6 +208,12 @@ export type MatchRecord_Deserialize = {
 	followerContractId?: string | null,
 	profit?: number | null,
 	message?: string | null,
+	/**  Absent on rows saved before these details were kept. */
+	payout?: number | null,
+	duration?: number | null,
+	durationUnit?: string | null,
+	barrier?: string | null,
+	longcode?: string | null,
 };
 
 export type MatchRecord_Serialize = {
@@ -187,6 +230,12 @@ export type MatchRecord_Serialize = {
 	followerContractId: string | null,
 	profit: number | null,
 	message: string | null,
+	/**  Absent on rows saved before these details were kept. */
+	payout: number | null,
+	duration: number | null,
+	durationUnit: string | null,
+	barrier: string | null,
+	longcode: string | null,
 };
 
 export type MatchStatus = "buySent" | "buyUnknown" | "open" | "won" | "lost" | "buyFailed";
@@ -197,24 +246,71 @@ export type MaxMartingaleAction =
 /**  Keep trading at the last martingale level. */
 "continue";
 
-export type PhaseView = "idle" | "armed" | "buySent" | "buyUnknown" | "open" | "stopped";
+export type PeriodStats = {
+	trades: number,
+	wins: number,
+	losses: number,
+	profit: number | null,
+};
 
 export type Role = "master" | "follower";
+
+export type SessionRow = SessionRow_Serialize | SessionRow_Deserialize;
+
+export type SessionRow_Deserialize = {
+	/**  A number, not `i64`: specta refuses BigInt types. */
+	id: number | null,
+	startedAt: number | null,
+	endedAt?: number | null,
+	stopReason?: string | null,
+	trades: number,
+	profit: number | null,
+};
+
+export type SessionRow_Serialize = {
+	/**  A number, not `i64`: specta refuses BigInt types. */
+	id: number | null,
+	startedAt: number | null,
+	endedAt: number | null,
+	stopReason: string | null,
+	trades: number,
+	profit: number | null,
+};
 
 export type SessionSettings = SessionSettings_Serialize | SessionSettings_Deserialize;
 
 export type SessionSettings_Deserialize = {
 	pattern: string,
+	/**  Off: every master buy is copied; the log is still recorded. */
+	patternEnabled?: boolean,
 	stake: StakeSettings,
 	filter: TradeFilter,
 	limits: Limits_Deserialize,
+	followMode?: FollowMode,
+	/**  Used only in Just Follow. */
+	maxOpenTrades?: number,
 };
 
 export type SessionSettings_Serialize = {
 	pattern: string,
+	/**  Off: every master buy is copied; the log is still recorded. */
+	patternEnabled: boolean,
 	stake: StakeSettings,
 	filter: TradeFilter,
 	limits: Limits_Serialize,
+	followMode: FollowMode,
+	/**  Used only in Just Follow. */
+	maxOpenTrades: number,
+};
+
+export type SessionStateView = "idle" | "armed" | "paused" | 
+/**  A limit was hit or a stop asked for: no new copies, the open ones finish first. */
+"stopping" | "stopped";
+
+/**  A session ended for any reason but the user stopping it. */
+export type SessionStopped = {
+	reason: StopReason,
+	stats: Stats,
 };
 
 export type StakeSettings = {

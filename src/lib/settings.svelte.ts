@@ -33,7 +33,10 @@ export async function toggleSession() {
 
   form.starting = true;
   try {
-    await commands.startSession($state.snapshot(form.settings));
+    const settings = $state.snapshot(form.settings);
+    // Only Just Follow reads it; the backend still needs a number.
+    if (settings.followMode !== "justFollow" && !Number.isFinite(settings.maxOpenTrades)) settings.maxOpenTrades = 3;
+    await commands.startSession(settings);
   } catch (e) {
     const fields = (e as { fields?: FieldError[] }).fields ?? [];
     form.fieldErrors = fields;
@@ -54,6 +57,7 @@ function missingNumbers(settings: SessionSettings): FieldError[] {
     ["stake.maxMartingale", stake.maxMartingale],
     ["stake.maxCompound", stake.maxCompound],
   ];
+  if (settings.followMode === "justFollow") required.push(["maxOpenTrades", settings.maxOpenTrades]);
   return required
     .filter(([, value]) => typeof value !== "number" || !Number.isFinite(value))
     .map(([field]) => ({ field, message: "Enter a number." }));

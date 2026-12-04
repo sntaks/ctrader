@@ -65,6 +65,16 @@ impl StakeSettings {
             .max(MIN_STAKE)
     }
 
+    /// Whether the stake can change with the follower's results: the exact cases where
+    /// [`Self::uncapped`] reaches its martingale or compound branch. The UI's Just Follow lock
+    /// (`needsWaitFinish` in SettingsForm.svelte) must use the same condition.
+    pub fn depends_on_results(&self) -> bool {
+        !self.follow_master_stake
+            && !self.safe_mode
+            && self.multiplier > 1.0
+            && (self.max_martingale > 0 || self.max_compound > 0)
+    }
+
     fn uncapped(&self, streak: Streak, master_buy_price: Option<f64>) -> f64 {
         if self.follow_master_stake {
             return master_buy_price.unwrap_or(self.stake).max(MIN_STAKE);
@@ -96,8 +106,9 @@ impl StakeSettings {
     }
 }
 
-/// Cap the stake to what the stop loss still allows: `stop_loss + session P/L` (no other trade can be
-/// open). `None` means the budget is below the Deriv minimum and the trade must be skipped.
+/// Cap the stake to what the stop loss still allows: `stop_loss + session_profit`, where the caller
+/// passes the realised P/L minus the stakes still open. `None` means the budget is below the Deriv
+/// minimum and the trade must be skipped.
 pub fn fit_to_stop_loss(stake: f64, stop_loss: Option<f64>, session_profit: f64) -> Option<f64> {
     let Some(stop_loss) = stop_loss else {
         return Some(stake);
