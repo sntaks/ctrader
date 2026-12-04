@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use specta::Type;
 use tokio::sync::{mpsc, oneshot};
 
+use super::claims::Claims;
 use super::contract::CopyContract;
 use super::master::{MasterEvent, MasterTracker, contract_profit};
 use super::outcomes::{Outcome, OutcomeQueue};
@@ -235,6 +236,7 @@ impl EngineHandle {
     pub fn spawn(
         sink: Box<dyn EngineSink>,
         limiter: Arc<RateLimiter>,
+        claims: Claims,
         config: EngineConfig,
     ) -> Self {
         let (inputs, receiver) = mpsc::unbounded_channel();
@@ -244,6 +246,7 @@ impl EngineHandle {
             inputs: inputs.clone(),
             sink,
             limiter,
+            claims,
             config,
             running: running.clone(),
             run: None,
@@ -335,8 +338,6 @@ struct Run {
     /// claim the same contract.
     reconcile_queue: VecDeque<String>,
     reconcile_in_flight: Option<String>,
-    /// Every follower contract tied to a match this session.
-    claimed: HashSet<String>,
     /// Master contracts already copied: a repeated buy message never places a second copy.
     copied_masters: HashSet<String>,
     /// The last match whose buy failed, and when: a confirmation arriving after that is flagged.
@@ -363,6 +364,8 @@ struct Engine {
     inputs: mpsc::UnboundedSender<Input>,
     sink: Box<dyn EngineSink>,
     limiter: Arc<RateLimiter>,
+    /// Follower contracts tied to a match, shared with recovery.
+    claims: Claims,
     config: EngineConfig,
     running: Arc<AtomicBool>,
     run: Option<Run>,
@@ -459,7 +462,6 @@ impl Engine {
             open: BTreeMap::new(),
             reconcile_queue: VecDeque::new(),
             reconcile_in_flight: None,
-            claimed: HashSet::new(),
             copied_masters: HashSet::new(),
             last_failed: None,
             shapes_logged: [false; 3],
@@ -815,7 +817,7 @@ impl Engine {
         stake: Option<f64>,
     ) {
         let run = self.run.as_ref().expect("active run");
-        if run.claimed.contains(&contract_id) {
+        if self.claims.contains(&contract_id) {
             return;
         }
         let looks_like = |match_id: &String, copy: &OpenCopy, wanted: &Slot| {
@@ -838,7 +840,9 @@ impl Engine {
             .min_by(|a, b| a.1.record.matched_at.total_cmp(&b.1.record.matched_at))
             .map(|(match_id, _)| match_id.clone());
         match oldest_unknown {
-            Some(match_id) => self.accept(&match_id, contract_id, &Value::Null),
+            Some(match_id) => {
+                self.accept(&match_id, contract_id, &Value::Null);
+            }
             None => self.on_late_confirmation(contract_id, symbol),
         }
     }
@@ -900,17 +904,22 @@ impl Engine {
         }
     }
 
-    fn accept(&mut self, match_id: &str, contract_id: String, details: &Value) {
+    /// Tie the contract to this match. False when the match is no longer waiting for its buy, or
+    /// the contract already belongs to another match (here or in recovery).
+    fn accept(&mut self, match_id: &str, contract_id: String, details: &Value) -> bool {
         let run = self.run.as_mut().expect("active run");
-        if run.claimed.contains(&contract_id) {
+        if !matches!(
+            run.session.slots().get(match_id),
+            Some(Slot::BuySent | Slot::BuyUnknown)
+        ) {
+            return false;
+        }
+        if !self.claims.claim(&contract_id) {
             tracing::error!(%match_id, %contract_id, "contract already belongs to another match; not tied twice");
-            return;
+            return false;
         }
-        if !run.session.on_buy_accepted(match_id, contract_id.clone()) {
-            return;
-        }
+        run.session.on_buy_accepted(match_id, contract_id.clone());
         tracing::info!(%match_id, %contract_id, "follower contract open");
-        run.claimed.insert(contract_id.clone());
         run.reconcile_queue.retain(|id| id != match_id);
         self.update(match_id, |record| {
             record.status = MatchStatus::Open;
@@ -919,6 +928,7 @@ impl Engine {
             fill_details(record, &details);
         });
         self.subscribe_follower_contract(match_id);
+        true
     }
 
     fn fail(&mut self, match_id: &str, reason: String) {
@@ -1039,6 +1049,7 @@ impl Engine {
             sink,
             limiter,
             inputs,
+            claims,
             ..
         } = self;
         let run = run.as_mut().expect("active run");
@@ -1057,7 +1068,7 @@ impl Engine {
         };
 
         let mut taken = sink.known_contracts();
-        taken.extend(run.claimed.iter().cloned());
+        taken.extend(claims.all());
         let follower = run.follower.clone();
         let limiter = limiter.clone();
         let inputs = inputs.clone();
@@ -1083,7 +1094,7 @@ impl Engine {
             self.reconcile();
             return;
         }
-        let claimed_meanwhile = matches!(&result, Ok(Some(c)) if run.claimed.contains(c));
+        let claimed_meanwhile = matches!(&result, Ok(Some(c)) if self.claims.contains(c));
         let twin_waiting = run.twin_waiting(&match_id);
         let Some(copy) = run.open.get_mut(&match_id) else {
             self.reconcile();
@@ -1097,7 +1108,13 @@ impl Engine {
             // A buy just like this one still waits for its answer, and the contract found may be
             // its own: look again once that answer is in.
             Ok(Some(_)) if twin_waiting => self.later(Input::Reconcile(match_id), delays[0]),
-            Ok(Some(contract_id)) => self.accept(&match_id, contract_id, &Value::Null),
+            // Claimed by recovery between the check above and now: search again too.
+            Ok(Some(contract_id)) => {
+                if !self.accept(&match_id, contract_id, &Value::Null) {
+                    let run = self.run.as_mut().expect("active run");
+                    run.reconcile_queue.push_back(match_id);
+                }
+            }
             Ok(None) => {
                 copy.reconcile_misses += 1;
                 match delays.get(copy.reconcile_misses) {

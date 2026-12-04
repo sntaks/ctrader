@@ -8,6 +8,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use deriv_copy_trader_lib::deriv::limiter::RateLimiter;
 use deriv_copy_trader_lib::deriv::{ClientConfig, ClientHandle, DerivConfig, RestClient};
+use deriv_copy_trader_lib::engine::claims::Claims;
 use deriv_copy_trader_lib::engine::outcomes::Outcome;
 use deriv_copy_trader_lib::engine::runner::{
     EngineConfig, EngineHandle, EngineSink, EngineSnapshot, MatchRecord, MatchStatus, SessionStart,
@@ -117,15 +118,32 @@ async fn launch_with(
     refuse_start: bool,
     reconcile_ms: &[u64],
 ) -> (Harness, Result<(), StartError>) {
-    launch_configured(settings, refuse_start, engine_config(reconcile_ms)).await
+    launch_configured(
+        settings,
+        refuse_start,
+        engine_config(reconcile_ms),
+        Claims::default(),
+    )
+    .await
 }
 
 async fn launch_configured(
     settings: SessionSettings,
     refuse_start: bool,
     engine_config: EngineConfig,
+    claims: Claims,
 ) -> (Harness, Result<(), StartError>) {
-    let mock = mock_deriv::start().await;
+    launch_on(mock_deriv::start().await, settings, refuse_start, engine_config, claims).await
+}
+
+/// Start against this mock, which may already hold contracts.
+async fn launch_on(
+    mock: Arc<Mock>,
+    settings: SessionSettings,
+    refuse_start: bool,
+    engine_config: EngineConfig,
+    claims: Claims,
+) -> (Harness, Result<(), StartError>) {
     let rest = RestClient::new(DerivConfig {
         rest_base: mock.base(),
         app_id: Some(mock_deriv::APP_ID.into()),
@@ -134,6 +152,7 @@ async fn launch_configured(
     let engine = EngineHandle::spawn(
         Box::new(ChannelSink(sink, refuse_start)),
         Arc::new(RateLimiter::new(80)),
+        claims,
         engine_config,
     );
 
@@ -958,7 +977,7 @@ async fn a_buy_sent_long_after_its_match_is_still_reconciled() {
         }),
         ..engine_config(&[50, 100, 150])
     };
-    let (mut h, started) = launch_configured(settings("1"), false, config).await;
+    let (mut h, started) = launch_configured(settings("1"), false, config, Claims::default()).await;
     started.expect("session starts");
     *h.mock.buy_mode.lock().unwrap() = BuyMode::DropBeforeReply;
     h.mock.hold_proposals.store(true, Ordering::SeqCst);
@@ -997,4 +1016,32 @@ async fn a_repeated_master_buy_is_copied_once() {
     .await;
     assert_eq!(h.mock.received_of("proposal"), 2, "one copy per master trade");
     assert_eq!(h.mock.received_of("buy"), 2);
+}
+
+#[tokio::test]
+async fn a_search_skips_a_contract_recovery_already_tied() {
+    // An identical contract from an earlier session, tied by recovery but not saved yet.
+    let mock = mock_deriv::start().await;
+    let recovered = mock.follower_holds(digit_contract(), 1.0);
+    let claims = Claims::default();
+    assert!(claims.claim(&recovered.to_string()));
+    let (mut h, started) =
+        launch_on(mock, settings("1"), false, engine_config(&[50, 100, 150]), claims).await;
+    started.expect("session starts");
+    *h.mock.buy_mode.lock().unwrap() = BuyMode::DropBeforeReply;
+
+    h.trigger_match().await;
+    let record = h
+        .match_where(
+            |m| matches!(m.status, MatchStatus::Open | MatchStatus::BuyFailed),
+            "resolved",
+        )
+        .await;
+    let bought = *h.mock.follower_contracts().last().unwrap();
+    assert_ne!(bought, recovered);
+    assert_eq!(
+        (record.status, record.follower_contract_id),
+        (MatchStatus::Open, Some(bought.to_string()))
+    );
+    assert_eq!(h.mock.received_of("buy"), 1, "never re-sent");
 }

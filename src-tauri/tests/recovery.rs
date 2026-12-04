@@ -9,6 +9,7 @@ use deriv_copy_trader_lib::deriv::limiter::RateLimiter;
 use deriv_copy_trader_lib::deriv::{
     ClientConfig, ClientEvent, ClientHandle, DerivConfig, RestClient,
 };
+use deriv_copy_trader_lib::engine::claims::Claims;
 use deriv_copy_trader_lib::engine::runner::{MatchRecord, MatchStatus, SessionStart};
 use deriv_copy_trader_lib::engine::session::SessionSettings;
 use deriv_copy_trader_lib::recovery::{NOT_FOUND, Recovery};
@@ -96,9 +97,18 @@ async fn follower(mock: &Mock) -> ClientHandle {
 }
 
 fn recovery(history: &History, seen: Arc<Mutex<Vec<MatchRecord>>>) -> Recovery {
+    recovery_sharing(history, seen, Claims::default())
+}
+
+fn recovery_sharing(
+    history: &History,
+    seen: Arc<Mutex<Vec<MatchRecord>>>,
+    claims: Claims,
+) -> Recovery {
     Recovery::new(
         history.clone(),
         Arc::new(RateLimiter::new(80)),
+        claims,
         Arc::new(move |record| seen.lock().unwrap().push(record.clone())),
         Duration::from_millis(100),
     )
@@ -250,4 +260,47 @@ async fn recovers_two_open_rows_of_one_session() {
     let mut expected = vec![first.to_string(), second.to_string()];
     expected.sort();
     assert_eq!(found, expected);
+}
+
+#[tokio::test]
+async fn never_ties_a_contract_the_engine_claimed_during_the_search() {
+    let mock = mock_deriv::start().await;
+    let engines = mock.follower_holds(contract(), 1.0);
+    let its_own = mock.follower_holds(contract(), 1.0);
+    mock.settle(its_own, 0.9);
+    let history = history_with(
+        mock_deriv::FOLLOWER,
+        &[record("unconfirmed", MatchStatus::BuySent, None)],
+    );
+    let client = follower(&mock).await;
+    let claims = Claims::default();
+
+    // The search is out when the running session ties the first contract.
+    mock.hold_searches
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let run = tokio::spawn({
+        let (client, recovery) = (client.clone(), recovery_sharing(&history, Arc::default(), claims.clone()));
+        async move { recovery.run(&client).await }
+    });
+    timeout(Duration::from_secs(5), async {
+        while mock.received_of("portfolio") == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("search sent");
+    assert!(claims.claim(&engines.to_string()));
+    mock.hold_searches
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    timeout(Duration::from_secs(5), run)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(
+        status_of(&history, "unconfirmed"),
+        (MatchStatus::Won, Some(0.9), Some(its_own.to_string()))
+    );
+    assert_eq!(mock.received_of("buy") + mock.received_of("proposal"), 0);
 }

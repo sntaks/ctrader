@@ -19,6 +19,7 @@ use bridge::{QuitFlags, TauriSink};
 use connections::Connections;
 use deriv::limiter::{RateLimiter, TRADE_BUCKET_PER_MINUTE};
 use deriv::{DerivConfig, RestClient};
+use engine::claims::Claims;
 use engine::runner::{EngineConfig, EngineHandle};
 use recovery::Recovery;
 use store::db::History;
@@ -120,14 +121,21 @@ pub fn run() {
                 stopped: None,
             };
             let limiter = Arc::new(RateLimiter::new(TRADE_BUCKET_PER_MINUTE));
+            let claims = Claims::default();
             let engine = {
                 let _runtime = tauri::async_runtime::handle().inner().enter();
-                EngineHandle::spawn(Box::new(sink), limiter.clone(), EngineConfig::default())
+                EngineHandle::spawn(
+                    Box::new(sink),
+                    limiter.clone(),
+                    claims.clone(),
+                    EngineConfig::default(),
+                )
             };
             let notify_app = app.handle().clone();
             let recovery = Recovery::new(
                 history.clone(),
                 limiter,
+                claims,
                 Arc::new(move |record| {
                     let _ = events::MatchChanged(record.clone()).emit(&notify_app);
                 }),

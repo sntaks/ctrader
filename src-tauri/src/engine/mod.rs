@@ -1,5 +1,6 @@
 //! The trading rules, free of I/O so they can be tested exhaustively.
 
+pub mod claims;
 pub mod contract;
 pub mod filter;
 pub mod master;

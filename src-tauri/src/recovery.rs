@@ -11,6 +11,7 @@ use serde_json::json;
 use crate::deriv::limiter::RateLimiter;
 use crate::deriv::messages::number;
 use crate::deriv::{ClientHandle, DerivError};
+use crate::engine::claims::Claims;
 use crate::engine::master::contract_profit;
 use crate::engine::runner::{
     BoughtContract, MatchRecord, MatchStatus, find_bought_contract, numeric,
@@ -27,6 +28,8 @@ pub const NOT_FOUND: &str =
 pub struct Recovery {
     history: History,
     limiter: Arc<RateLimiter>,
+    /// Follower contracts tied to a match, shared with the engine.
+    claims: Claims,
     notify: Arc<dyn Fn(&MatchRecord) + Send + Sync>,
     busy: Arc<AtomicBool>,
     /// Longest wait between checks of a contract that is still open.
@@ -37,12 +40,14 @@ impl Recovery {
     pub fn new(
         history: History,
         limiter: Arc<RateLimiter>,
+        claims: Claims,
         notify: Arc<dyn Fn(&MatchRecord) + Send + Sync>,
         max_wait: Duration,
     ) -> Self {
         Self {
             history,
             limiter,
+            claims,
             notify,
             busy: Arc::new(AtomicBool::new(false)),
             max_wait,
@@ -84,15 +89,25 @@ impl Recovery {
         for mut record in pending {
             if record.follower_contract_id.is_none() {
                 let since = ((record.matched_at / 1000.0) as u64).saturating_sub(SLACK_SECS);
-                let found = find_bought_contract(
-                    follower,
-                    &self.limiter,
-                    &BoughtContract::of_record(&record),
-                    since,
-                    &taken,
-                )
-                .await
-                .map_err(|e| e.to_string())?;
+                let found = loop {
+                    taken.extend(self.claims.all());
+                    let found = find_bought_contract(
+                        follower,
+                        &self.limiter,
+                        &BoughtContract::of_record(&record),
+                        since,
+                        &taken,
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+                    match found {
+                        // The engine tied it while this search ran: look again without it.
+                        Some(contract_id) if !self.claims.claim(&contract_id) => {
+                            taken.insert(contract_id);
+                        }
+                        found => break found,
+                    }
+                };
 
                 match found {
                     Some(contract_id) => {
