@@ -13,7 +13,7 @@
 
 <dialog
   bind:this={dialog}
-  class="m-auto w-[24rem] rounded-lg border border-line bg-canvas p-6 text-ink shadow-2xl backdrop:bg-black/50"
+  class="dialog w-[24rem]"
   aria-labelledby="stop-title"
 >
   <h2 id="stop-title" class="text-lg font-semibold">{stopped ? stopWording[stopped.reason](stopped.stats.profit) : ""}</h2>

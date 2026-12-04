@@ -52,7 +52,7 @@
 
   {#if s}
     {#if running}
-      <p class="mt-3 rounded-md bg-line/50 px-3 py-2 text-sm text-muted">Stop the session to change settings.</p>
+      <p class="mt-3 rounded-[3px] border border-line bg-canvas px-3 py-2 text-sm text-muted">Stop the session to change settings.</p>
     {/if}
 
     <fieldset disabled={running} class="contents">
@@ -70,13 +70,13 @@
               >
                 ?
               </summary>
-              <p class="absolute right-0 z-10 mt-1 w-64 rounded-md border border-line bg-raised p-3 text-xs text-ink shadow-lg">
+              <p class="absolute right-0 z-10 mt-1 w-64 rounded-[3px] border border-line bg-raised p-3 text-xs text-ink shadow-[0_8px_20px_-6px_rgb(0_0_0/0.3)]">
                 The pattern is matched against the end of the master's win/loss log (1 = win, 0 = loss). Use 000 to wait for three losses in a row.
               </p>
             </details>
           </div>
           <input
-            class="field text-lg font-semibold tracking-[0.3em] disabled:opacity-40"
+            class="field font-mono text-lg tracking-[0.3em] disabled:opacity-40"
             aria-label="Pattern"
             maxlength="20"
             spellcheck="false"
@@ -110,11 +110,11 @@
       </Group>
 
       <Group title="Follow mode">
-        <div class="grid grid-cols-2 gap-1 rounded-md border border-line p-0.5" role="group" aria-label="Follow mode">
+        <div class="grid grid-cols-2 gap-1 rounded-[3px] border border-line bg-canvas p-0.5" role="group" aria-label="Follow mode">
           {#each followModes as [mode, label] (mode)}
             <button
               type="button"
-              class="rounded px-2 py-1 text-sm disabled:opacity-40 {s.followMode === mode ? 'bg-line font-semibold text-ink' : 'text-muted hover:text-ink'}"
+              class="rounded-[2px] px-2 py-1 text-sm transition-colors disabled:opacity-40 {s.followMode === mode ? 'bg-raised font-semibold text-ink shadow-[0_1px_2px_rgb(0_0_0/0.12)]' : 'text-muted hover:text-ink'}"
               aria-pressed={s.followMode === mode}
               disabled={mode === "justFollow" && needsWaitFinish}
               onclick={() => (s.followMode = mode)}

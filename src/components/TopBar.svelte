@@ -37,12 +37,21 @@
   }
 </script>
 
-<header class="flex items-center gap-3 border-b border-line px-4 py-2.5">
-  <h1 class="mr-auto text-[15px] font-semibold">Deriv Copy Trader</h1>
+<header class="flex items-center gap-3 border-b border-line bg-raised px-4 py-2.5">
+  <h1 class="mr-auto flex items-center gap-2.5 text-[15px] font-semibold tracking-[-0.01em]">
+    <svg class="size-6" viewBox="64 64 896 896" aria-hidden="true">
+      <rect x="64" y="64" width="896" height="896" rx="208" fill="#1b1c1f" />
+      <g fill="none" stroke-linecap="round" stroke-linejoin="round" stroke-width="84">
+        <polyline points="264,704 448,520 576,648 808,416" stroke="#5876ee" />
+        <polyline points="216,616 400,432 528,560 760,328" stroke="#f5f4ef" />
+      </g>
+    </svg>
+    Shadowtrade
+  </h1>
   <ConnectionChip connection={connections.master} />
   <ConnectionChip connection={connections.follower} />
   <button
-    class="rounded-md p-2 text-muted hover:text-ink"
+    class="rounded-[3px] p-2 text-muted transition-colors hover:bg-canvas hover:text-ink"
     aria-label={theme === "dark" ? "Use light mode" : "Use dark mode"}
     title={theme === "dark" ? "Light mode" : "Dark mode"}
     onclick={switchTheme}
@@ -54,8 +63,8 @@
     {/if}
   </button>
   <button
-    class="min-w-28 rounded-md px-5 py-2 text-sm font-semibold text-white transition-colors disabled:opacity-40
-      {running ? 'bg-loss hover:brightness-110' : 'bg-win hover:brightness-110'}"
+    class="min-w-28 rounded-[3px] px-5 py-2 text-sm font-semibold text-knockout transition-[filter] hover:brightness-110 disabled:opacity-40 disabled:hover:brightness-100
+      {running ? 'bg-loss' : 'bg-match'}"
     disabled={(!running && !ready) || form.starting || (stopping && running)}
     title={!running && !ready ? "Connect both accounts first" : "Space"}
     onclick={toggle}

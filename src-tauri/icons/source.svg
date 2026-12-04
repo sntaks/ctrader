@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <rect x="64" y="64" width="896" height="896" rx="208" fill="#1b1c1f"/>
+  <g fill="none" stroke-linecap="round" stroke-linejoin="round" stroke-width="84">
+    <polyline points="264,704 448,520 576,648 808,416" stroke="#5876ee"/>
+    <polyline points="216,616 400,432 528,560 760,328" stroke="#f5f4ef"/>
+  </g>
+</svg>

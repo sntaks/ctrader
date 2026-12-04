@@ -57,7 +57,7 @@
       {#each [["Master", connections.master], ["Follower", connections.follower]] as const as [label, c] (label)}
         <div>
           <dt class="hint">{label}</dt>
-          <dd class="text-xl font-medium">{formatMoney(c.balance, c.currency)}</dd>
+          <dd class="font-mono text-xl">{formatMoney(c.balance, c.currency)}</dd>
         </div>
       {/each}
     </dl>
@@ -71,15 +71,15 @@
           <dl class="flex flex-wrap gap-x-8 gap-y-2">
             <div>
               <dt class="hint">{label} profit</dt>
-              <dd class="text-xl font-medium {tone(s.profit)}">{signedMoney(s.profit ?? 0)}</dd>
+              <dd class="font-mono text-xl {tone(s.profit)}">{signedMoney(s.profit ?? 0)}</dd>
             </div>
             <div>
               <dt class="hint">Win rate</dt>
-              <dd class="text-xl font-medium">{winRate(s)}</dd>
+              <dd class="font-mono text-xl">{winRate(s)}</dd>
             </div>
             <div>
               <dt class="hint">Trades</dt>
-              <dd class="text-xl font-medium">{s.trades}</dd>
+              <dd class="font-mono text-xl">{s.trades}</dd>
             </div>
           </dl>
         {/each}
@@ -101,12 +101,12 @@
           </thead>
           <tbody>
             {#each summary.recentSessions as s, i (s.id ?? `row-${i}`)}
-              <tr class="border-b border-line/60">
-                <td class="py-2 pr-3 text-muted">{dayTime(s.startedAt) || "—"}</td>
-                <td class="pr-3">{length(s.startedAt, s.endedAt ?? null)}</td>
+              <tr class="border-b border-line/60 transition-colors hover:bg-raised">
+                <td class="py-2 pr-3 font-mono text-muted">{dayTime(s.startedAt) || "—"}</td>
+                <td class="pr-3 font-mono">{length(s.startedAt, s.endedAt ?? null)}</td>
                 <td class="pr-3">{reason(s.stopReason ?? null, s.profit)}</td>
-                <td class="pr-3 text-right">{s.trades}</td>
-                <td class="text-right {tone(s.profit)}">{signedMoney(s.profit ?? 0)}</td>
+                <td class="pr-3 text-right font-mono">{s.trades}</td>
+                <td class="text-right font-mono {tone(s.profit)}">{signedMoney(s.profit ?? 0)}</td>
               </tr>
             {:else}
               <tr><td colspan="5" class="py-6 text-center text-muted">Sessions appear here.</td></tr>

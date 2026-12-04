@@ -16,23 +16,24 @@
   const matched = $derived(pattern.length > 0 && progress === pattern.length);
 </script>
 
-<section aria-labelledby="log-title" class="rounded-lg border border-line bg-raised px-6 pt-4 pb-6">
-  <div class="flex items-baseline justify-between">
+<section aria-labelledby="log-title" class="rounded-md border border-line bg-raised px-6 pt-4 pb-5">
+  <div class="flex items-baseline justify-between gap-4">
     <h2 id="log-title" class="text-sm font-semibold">Master results</h2>
     {#if pattern.length}
-      <p class="text-sm {matched ? 'text-match' : 'text-muted'}">
+      <p class="text-sm {matched ? 'font-medium text-match' : 'text-muted'}">
         {matched ? "Pattern matched: copying the master's next trade" : `${progress} of ${pattern.length} pattern results in place`}
       </p>
     {/if}
   </div>
 
-  <div class="mt-5 flex flex-col items-end gap-2 overflow-hidden">
+  <!-- A tape that runs off to the left; the newest result sits on the right. -->
+  <div class="mt-5 flex flex-col items-end gap-1.5 overflow-hidden [mask-image:linear-gradient(to_right,transparent,black_5rem)]">
     <!-- The pattern, lined up over the end of the log. -->
-    <div class="flex gap-1.5" aria-label="Pattern {pattern.join('')}">
+    <div class="flex {pattern.length ? 'rounded-[3px] border border-transparent' : ''}" aria-label="Pattern {pattern.join('')}">
       {#each pattern as digit, i (i)}
         <span
-          class="flex size-10 items-center justify-center rounded-md border-2 text-base font-semibold transition-colors duration-200
-            {i < progress ? 'border-match bg-match/15 text-match' : 'border-line text-muted'}"
+          class="flex h-7 w-8 items-center justify-center font-mono text-sm transition-colors duration-200
+            {i < progress ? 'rounded-[2px] bg-match/15 font-medium text-match' : 'text-muted'}"
         >
           {digit}
         </span>
@@ -40,20 +41,26 @@
     </div>
 
     <!-- The master's settled results since the last match, newest on the right. -->
-    <div class="flex gap-1.5" aria-label="Master results {log.join('') || 'none yet'}">
+    <div
+      class="flex {shown.length + needed.length ? 'rounded-[3px] border border-line bg-canvas' : ''}"
+      aria-label="Master results {log.join('') || 'none yet'}"
+    >
       {#each shown as digit, i (offset + i)}
         <span
-          in:scale={{ duration: 160, start: 0.6 }}
-          class="flex size-10 shrink-0 items-center justify-center rounded-md text-base font-semibold text-white
-            {digit === '1' ? 'bg-win' : 'bg-loss'}
-            {i >= shown.length - progress ? 'ring-2 ring-match ring-offset-2 ring-offset-raised' : ''}"
+          in:scale={{ duration: 160, start: 0.7 }}
+          class="flex h-10 w-8 shrink-0 items-center justify-center border-l border-line font-mono text-base first:border-l-0
+            {i >= shown.length - progress
+            ? 'bg-match/15 font-medium text-match shadow-[inset_0_2px_0_var(--c-match)]'
+            : digit === '1'
+              ? 'text-win'
+              : 'text-loss'}"
           title={digit === "1" ? "Win" : "Loss"}
         >
           {digit}
         </span>
       {/each}
       {#each needed as digit, i (`next-${i}`)}
-        <span class="flex size-10 shrink-0 items-center justify-center rounded-md border border-dashed border-line text-sm text-muted/50">
+        <span class="flex h-10 w-8 shrink-0 items-center justify-center border-l border-dashed border-line bg-raised font-mono text-sm text-muted/60 first:border-l-0">
           {digit}
         </span>
       {/each}
@@ -61,7 +68,7 @@
   </div>
 
   {#if log.length === 0}
-    <p class="mt-4 text-right text-sm text-muted">
+    <p class="mt-3 text-right text-sm text-muted">
       {snapshot.running ? "Waiting for the master's next settled trade." : "Start a session to record the master's results here."}
     </p>
   {/if}

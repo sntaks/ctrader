@@ -11,7 +11,7 @@
 
 <dialog
   bind:this={dialog}
-  class="m-auto w-[28rem] rounded-lg border border-line bg-canvas p-6 text-ink shadow-2xl backdrop:bg-black/50"
+  class="dialog w-[28rem]"
   aria-labelledby="close-title"
 >
   <h2 id="close-title" class="text-lg font-semibold">{open ? `${openCount} ${openCount === 1 ? "trade" : "trades"} still open` : "A session is running"}</h2>
@@ -25,7 +25,7 @@
     {#if open}
       <button class="btn" onclick={() => commands.quitNow()}>Close now</button>
     {/if}
-    <button class="rounded-md bg-loss px-4 py-1.5 text-sm font-semibold text-white" onclick={() => (dialog.close(), commands.stopAndQuit())}>
+    <button class="rounded-[3px] bg-loss px-4 py-1.5 text-sm font-semibold text-knockout hover:brightness-110" onclick={() => (dialog.close(), commands.stopAndQuit())}>
       {open ? "Stop and close after they settle" : "Stop and close"}
     </button>
   </div>

@@ -61,14 +61,14 @@
 
 <section class="space-y-4">
   <div class="flex items-center gap-2.5">
-    <span class="size-2.5 rounded-full {dot[snapshot.state]}"></span>
+    <span class="size-2 rounded-full {dot[snapshot.state]}"></span>
     <span class="text-base font-medium">{stateLabel[snapshot.state]}</span>
     {#if snapshot.notice}
       <span class="h-4 w-px bg-line"></span>
       <span class="truncate text-sm text-ink/80" title={snapshot.notice}>{snapshot.notice}</span>
     {/if}
     {#if snapshot.running}
-      {#if elapsed}<span class="ml-auto text-sm text-muted" aria-label="Running time">{elapsed}</span>{/if}
+      {#if elapsed}<span class="ml-auto font-mono text-sm text-muted" aria-label="Running time">{elapsed}</span>{/if}
       {#if canPause}
         <button class="btn {elapsed ? '' : 'ml-auto'}" onclick={togglePause}>{snapshot.state === "paused" ? "Resume" : "Pause"}</button>
       {/if}
@@ -76,22 +76,22 @@
   </div>
   {#if actionError}<p class="error">{actionError}</p>{/if}
 
-  <dl class="flex flex-wrap gap-x-8 gap-y-2">
+  <dl class="flex flex-wrap gap-y-3 border-y border-line py-3">
     {#each [["Trades", stats.trades], ["Won", stats.wins], ["Lost", stats.losses]] as [label, value] (label)}
-      <div>
+      <div class="border-r border-line pr-6 pl-6 first:pl-0">
         <dt class="hint">{label}</dt>
-        <dd class="text-xl font-medium">{value}</dd>
+        <dd class="font-mono text-xl">{value}</dd>
       </div>
     {/each}
-    <div>
+    <div class="border-r border-line px-6">
       <dt class="hint">Profit</dt>
-      <dd class="text-xl font-medium {profit > 0 ? 'text-win' : profit < 0 ? 'text-loss' : ''}">
+      <dd class="font-mono text-xl {profit > 0 ? 'text-win' : profit < 0 ? 'text-loss' : ''}">
         {profit > 0 ? "+" : ""}{profit.toFixed(2)}
       </dd>
     </div>
-    <div>
+    <div class="px-6">
       <dt class="hint">Open</dt>
-      <dd class="text-xl font-medium">{snapshot.openCount}/{snapshot.maxOpen}</dd>
+      <dd class="font-mono text-xl">{snapshot.openCount}/{snapshot.maxOpen}</dd>
     </div>
   </dl>
 
@@ -99,13 +99,13 @@
     <div class="grid max-w-xl grid-cols-[auto_1fr_auto] items-center gap-x-3 gap-y-1.5 text-sm">
       {#each progress as row (row.label)}
         <span class="text-muted">Stop at {row.limit} {row.label}</span>
-        <span class="h-1.5 overflow-hidden rounded-full bg-line">
+        <span class="h-1 overflow-hidden rounded-[1px] bg-line">
           <span
-            class="block h-full rounded-full bg-match transition-[width] duration-300"
+            class="block h-full bg-match transition-[width] duration-300 ease-out"
             style="width: {Math.min(100, (row.value / row.limit) * 100)}%"
           ></span>
         </span>
-        <span>{Number.isInteger(row.value) ? row.value : row.value.toFixed(2)}</span>
+        <span class="text-right font-mono">{Number.isInteger(row.value) ? row.value : row.value.toFixed(2)}</span>
       {/each}
     </div>
   {/if}

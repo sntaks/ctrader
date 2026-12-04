@@ -51,10 +51,10 @@
 <div class="flex h-full flex-col">
   <TopBar bind:this={topBar} />
 
-  <nav class="flex gap-1 border-b border-line px-4" aria-label="Views">
+  <nav class="flex gap-1 border-b border-line bg-raised px-4" aria-label="Views">
     {#each [["trade", "Trade"], ["dashboard", "Dashboard"]] as const as [id, label] (id)}
       <button
-        class="-mb-px border-b-2 px-3 py-2 text-sm {tab === id ? 'border-win font-semibold text-ink' : 'border-transparent text-muted hover:text-ink'}"
+        class="-mb-px border-b-2 px-3 py-2 text-sm {tab === id ? 'border-match font-semibold text-ink' : 'border-transparent text-muted transition-colors hover:text-ink'}"
         aria-current={tab === id ? "page" : undefined}
         onclick={() => (tab = id)}
       >
@@ -65,7 +65,7 @@
 
   {#if tab === "trade"}
     <div class="flex min-h-0 flex-1">
-      <aside class="w-[21rem] shrink-0 overflow-y-auto border-r border-line" aria-label="Settings">
+      <aside class="w-[21rem] shrink-0 overflow-y-auto border-r border-line bg-raised" aria-label="Settings">
         <SettingsForm />
         {#if form.error}<p class="error px-4 pb-4">{form.error}</p>{/if}
       </aside>
@@ -78,7 +78,7 @@
             <h2 id="history-title" class="text-sm font-semibold">Copied trades</h2>
             <span class="ml-auto text-xs text-muted" role="status">{exportNote}</span>
             <button
-              class="rounded-md border border-line px-3 py-1 text-xs hover:text-ink disabled:opacity-40"
+              class="rounded-[3px] border border-line bg-raised px-3 py-1 text-xs transition-colors hover:border-muted hover:text-ink disabled:opacity-40"
               disabled={exporting || engine.matches.length === 0}
               onclick={exportHistory}
             >
