@@ -186,6 +186,12 @@ export type MatchRecord_Deserialize = {
 	followerContractId?: string | null,
 	profit?: number | null,
 	message?: string | null,
+	/**  Absent on rows saved before these details were kept. */
+	payout?: number | null,
+	duration?: number | null,
+	durationUnit?: string | null,
+	barrier?: string | null,
+	longcode?: string | null,
 };
 
 export type MatchRecord_Serialize = {
@@ -202,6 +208,12 @@ export type MatchRecord_Serialize = {
 	followerContractId: string | null,
 	profit: number | null,
 	message: string | null,
+	/**  Absent on rows saved before these details were kept. */
+	payout: number | null,
+	duration: number | null,
+	durationUnit: string | null,
+	barrier: string | null,
+	longcode: string | null,
 };
 
 export type MatchStatus = "buySent" | "buyUnknown" | "open" | "won" | "lost" | "buyFailed";

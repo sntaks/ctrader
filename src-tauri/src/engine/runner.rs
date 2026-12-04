@@ -117,6 +117,12 @@ pub struct MatchRecord {
     pub follower_contract_id: Option<String>,
     pub profit: Option<f64>,
     pub message: Option<String>,
+    /// Absent on rows saved before these details were kept.
+    pub payout: Option<f64>,
+    pub duration: Option<u32>,
+    pub duration_unit: Option<String>,
+    pub barrier: Option<String>,
+    pub longcode: Option<String>,
 }
 
 /// A session about to start, as the sink records it.
@@ -156,6 +162,8 @@ pub enum StartError {
 enum BuyResult {
     Accepted {
         contract_id: String,
+        /// The `buy` object of the response; empty when found by reconciling.
+        details: Value,
     },
     /// Deriv may have opened the contract: reconcile, never re-send.
     Unknown(DerivError),
@@ -312,7 +320,7 @@ struct Run {
     claimed: HashSet<String>,
     /// The last match whose buy failed, and when: a confirmation arriving after that is flagged.
     last_failed: Option<(MatchRecord, u64)>,
-    shapes_logged: [bool; 2],
+    shapes_logged: [bool; 3],
 }
 
 impl Run {
@@ -432,7 +440,7 @@ impl Engine {
             reconcile_in_flight: None,
             claimed: HashSet::new(),
             last_failed: None,
-            shapes_logged: [false; 2],
+            shapes_logged: [false; 3],
         });
 
         Ok(())
@@ -621,6 +629,11 @@ impl Engine {
             follower_contract_id: None,
             profit: None,
             message: None,
+            payout: None,
+            duration: Some(order.contract.duration),
+            duration_unit: Some(order.contract.duration_unit.clone()),
+            barrier: order.contract.barrier.clone(),
+            longcode: None,
         };
 
         if let Err(error) = self.sink.record_match(&record) {
@@ -796,7 +809,7 @@ impl Engine {
             .min_by(|a, b| a.1.record.matched_at.total_cmp(&b.1.record.matched_at))
             .map(|(match_id, _)| match_id.clone());
         match oldest_unknown {
-            Some(match_id) => self.accept(&match_id, contract_id),
+            Some(match_id) => self.accept(&match_id, contract_id, &Value::Null),
             None => self.on_late_confirmation(contract_id, symbol),
         }
     }
@@ -817,7 +830,21 @@ impl Engine {
 
     fn on_buy_done(&mut self, match_id: String, result: BuyResult) {
         match result {
-            BuyResult::Accepted { contract_id } => self.accept(&match_id, contract_id),
+            BuyResult::Accepted {
+                contract_id,
+                details,
+            } => {
+                let run = self.run.as_mut().expect("active run");
+                if !run.shapes_logged[2] {
+                    run.shapes_logged[2] = true;
+                    tracing::info!(
+                        payout = %json_type(&details["payout"]),
+                        longcode = %json_type(&details["longcode"]),
+                        "first buy response: detail fields"
+                    );
+                }
+                self.accept(&match_id, contract_id, &details);
+            }
             BuyResult::Failed(error) => self.fail(&match_id, error.to_string()),
             BuyResult::Unknown(error) => {
                 let run = self.run.as_mut().expect("active run");
@@ -840,7 +867,7 @@ impl Engine {
         }
     }
 
-    fn accept(&mut self, match_id: &str, contract_id: String) {
+    fn accept(&mut self, match_id: &str, contract_id: String, details: &Value) {
         let run = self.run.as_mut().expect("active run");
         if run.claimed.contains(&contract_id) {
             tracing::error!(%match_id, %contract_id, "contract already belongs to another match; not tied twice");
@@ -856,6 +883,7 @@ impl Engine {
             record.status = MatchStatus::Open;
             record.follower_contract_id = Some(contract_id);
             record.message = None;
+            fill_details(record, &details);
         });
         self.subscribe_follower_contract(match_id);
     }
@@ -940,6 +968,7 @@ impl Engine {
         } else if let Some(reason) = run.session.stopping() {
             self.notice = Some(finishing_notice(reason, still_open));
         }
+        let details = contract.clone();
         self.update(&match_id, |record| {
             record.status = if settlement.win {
                 MatchStatus::Won
@@ -947,6 +976,7 @@ impl Engine {
                 MatchStatus::Lost
             };
             record.profit = Some(profit);
+            fill_details(record, &details);
         });
         self.finish(&match_id);
     }
@@ -1025,7 +1055,7 @@ impl Engine {
             // A buy just like this one still waits for its answer, and the contract found may be
             // its own: look again once that answer is in.
             Ok(Some(_)) if twin_waiting => self.later(Input::Reconcile(match_id), delays[0]),
-            Ok(Some(contract_id)) => self.accept(&match_id, contract_id),
+            Ok(Some(contract_id)) => self.accept(&match_id, contract_id, &Value::Null),
             Ok(None) => {
                 copy.reconcile_misses += 1;
                 match delays.get(copy.reconcile_misses) {
@@ -1236,7 +1266,10 @@ async fn buy(
         .await
     {
         Ok(response) => match id(&response["buy"]["contract_id"]) {
-            Some(contract_id) => BuyResult::Accepted { contract_id },
+            Some(contract_id) => BuyResult::Accepted {
+                contract_id,
+                details: response["buy"].clone(),
+            },
             None => BuyResult::Unknown(DerivError::Api {
                 code: "UnexpectedResponse".into(),
                 message: "Deriv confirmed the buy without a contract ID.".into(),
@@ -1244,6 +1277,31 @@ async fn buy(
         },
         Err(error @ (DerivError::Disconnected | DerivError::Timeout)) => BuyResult::Unknown(error),
         Err(error) => BuyResult::Failed(error),
+    }
+}
+
+/// A JSON value's type name; never the value.
+fn json_type(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "absent",
+        Value::Bool(_) => "bool",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+/// Fill payout and longcode from a buy response or a contract update, keeping what is already known.
+fn fill_details(record: &mut MatchRecord, source: &Value) {
+    if record.payout.is_none() {
+        record.payout = number(&source["payout"]);
+    }
+    if record.longcode.is_none() {
+        record.longcode = source["longcode"]
+            .as_str()
+            .filter(|text| !text.is_empty())
+            .map(str::to_string);
     }
 }
 

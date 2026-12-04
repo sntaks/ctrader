@@ -42,6 +42,11 @@ fn record(match_id: &str, status: MatchStatus, follower_contract_id: Option<u64>
         follower_contract_id: follower_contract_id.map(|id| id.to_string()),
         profit: None,
         message: None,
+        payout: None,
+        duration: None,
+        duration_unit: None,
+        barrier: None,
+        longcode: None,
     }
 }
 
@@ -217,4 +222,32 @@ async fn a_contract_deriv_cannot_show_does_not_block_the_others() {
     let missing = history.find_match("missing").unwrap().unwrap();
     assert_eq!(missing.status, MatchStatus::Open);
     assert!(missing.message.is_some_and(|m| m.contains("999999")));
+}
+
+#[tokio::test]
+async fn recovers_two_open_rows_of_one_session() {
+    let mock = mock_deriv::start().await;
+    let first = mock.follower_holds(contract(), 1.0);
+    let second = mock.follower_holds(contract(), 1.0);
+    mock.settle(first, 0.9);
+    mock.settle(second, 0.9);
+    let history = history_with(
+        mock_deriv::FOLLOWER,
+        &[
+            record("twin-a", MatchStatus::BuySent, None),
+            record("twin-b", MatchStatus::BuySent, None),
+        ],
+    );
+    let client = follower(&mock).await;
+
+    recovery(&history, Arc::default()).run(&client).await.unwrap();
+
+    let a = status_of(&history, "twin-a").2.expect("twin-a tied");
+    let b = status_of(&history, "twin-b").2.expect("twin-b tied");
+    assert_ne!(a, b);
+    let mut found = vec![a, b];
+    found.sort();
+    let mut expected = vec![first.to_string(), second.to_string()];
+    expected.sort();
+    assert_eq!(found, expected);
 }
