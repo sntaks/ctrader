@@ -2,7 +2,7 @@
 //! requests arrive as messages; requests run in spawned tasks that report back, so nothing here waits
 //! on the network and no lock guards a trading decision.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -16,8 +16,8 @@ use super::contract::CopyContract;
 use super::master::{MasterEvent, MasterTracker, contract_profit};
 use super::outcomes::{Outcome, OutcomeQueue};
 use super::session::{
-    CopyDecision, FieldError, MatchOrder, Phase, Session, SessionSettings, SkipReason, Stats,
-    StopReason,
+    CopyDecision, FieldError, MatchOrder, Session, SessionSettings, SessionState, SkipReason, Slot,
+    Stats, StopReason,
 };
 use crate::deriv::limiter::RateLimiter;
 use crate::deriv::messages::{id, msg_type, number, shape};
@@ -33,7 +33,7 @@ const BUY_WINDOW_SECS: u64 = 120;
 #[derive(Debug, Clone)]
 pub struct EngineConfig {
     /// Waits before each search for the contract of an unconfirmed buy. The buy is declared failed
-    /// only after every search finds nothing; until then no other buy can happen.
+    /// only after every search finds nothing; until then its slot stays taken.
     pub reconcile_delays: Vec<Duration>,
     pub retry_delay: Duration,
 }
@@ -54,17 +54,19 @@ impl Default for EngineConfig {
 const WAITING_FOR_RESULTS: &str =
     "Skipped a master trade: earlier master results were still loading.";
 
+const NOTHING_FOUND: &str = "Deriv shows no contract for this buy; nothing was opened.";
+
 /// How long after a failed buy a late confirmation from Deriv is still flagged.
 const LATE_CONFIRMATION_SECS: u64 = 300;
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Type)]
 #[serde(rename_all = "camelCase")]
-pub enum PhaseView {
+pub enum SessionStateView {
     Idle,
     Armed,
-    BuySent,
-    BuyUnknown,
-    Open,
+    Paused,
+    /// A limit was hit or a stop asked for: no new copies, the open ones finish first.
+    Stopping,
     Stopped,
 }
 
@@ -72,13 +74,19 @@ pub enum PhaseView {
 #[serde(rename_all = "camelCase")]
 pub struct EngineSnapshot {
     pub running: bool,
-    pub phase: PhaseView,
+    pub state: SessionStateView,
     pub stop_reason: Option<StopReason>,
     pub pattern: Option<String>,
+    pub pattern_enabled: bool,
     pub log: String,
     /// How much of the pattern the log has built (for highlighting).
     pub progress: u32,
     pub stats: Stats,
+    /// Follower copies not settled yet (bought, being bought or being checked).
+    pub open_count: u32,
+    pub max_open: u32,
+    /// Unix milliseconds.
+    pub started_at: Option<f64>,
     pub notice: Option<String>,
 }
 
@@ -131,6 +139,10 @@ pub trait EngineSink: Send + 'static {
     /// Every change of a match. The first call (`BuySent`) happens before the buy is sent; if it
     /// fails, the buy is not sent.
     fn record_match(&mut self, record: &MatchRecord) -> Result<(), String>;
+    /// Follower contracts already tied to a match: a search must not hand one out twice.
+    fn known_contracts(&mut self) -> HashSet<String> {
+        HashSet::new()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -160,6 +172,8 @@ enum Input {
         reply: oneshot::Sender<Result<(), StartError>>,
     },
     Stop,
+    Pause,
+    Resume,
     Snapshot(oneshot::Sender<EngineSnapshot>),
     MasterContract {
         transaction: Value,
@@ -175,8 +189,9 @@ enum Input {
         result: BuyResult,
     },
     FollowerPoc(Value),
-    ResubscribePoc,
-    Reconcile,
+    ResubscribePoc(String),
+    /// Queue this match's unconfirmed buy for a search.
+    Reconcile(String),
     Reconciled {
         match_id: String,
         result: Result<Option<String>, DerivError>,
@@ -245,11 +260,34 @@ impl EngineHandle {
         let _ = self.inputs.send(Input::Stop);
     }
 
+    /// Stop copying; the master log and open copies keep being tracked.
+    pub fn pause(&self) {
+        let _ = self.inputs.send(Input::Pause);
+    }
+
+    /// Copy again, starting from an empty log.
+    pub fn resume(&self) {
+        let _ = self.inputs.send(Input::Resume);
+    }
+
     pub async fn snapshot(&self) -> Option<EngineSnapshot> {
         let (reply, response) = oneshot::channel();
         let _ = self.inputs.send(Input::Snapshot(reply));
         response.await.ok()
     }
+}
+
+/// A follower copy from `BuySent` until it settles or fails.
+struct OpenCopy {
+    record: MatchRecord,
+    /// Kept for reconciling an unknown buy.
+    order: MatchOrder,
+    /// Unix seconds.
+    sent_at: u64,
+    /// A contract subscription was sent since the follower last connected.
+    subscribed: bool,
+    reconcile_misses: usize,
+    reconcile_errors: usize,
 }
 
 /// One session's live state and connections.
@@ -262,17 +300,34 @@ struct Run {
     outcomes: OutcomeQueue,
     master_down_since: Option<u64>,
     follower_connected: bool,
-    /// The match in flight, from `BuySent` until it settles or fails.
-    current: Option<MatchRecord>,
-    /// The order behind `current`, kept for reconciling an unknown buy.
-    current_order: Option<(MatchOrder, u64)>,
-    reconcile_wanted: bool,
-    reconcile_in_flight: bool,
-    reconcile_misses: usize,
-    reconcile_errors: usize,
+    /// Unix milliseconds.
+    started_at: f64,
+    /// match_id → its copy, mirroring the session's slots.
+    open: BTreeMap<String, OpenCopy>,
+    /// Unknown buys waiting for a search. Searches run one at a time, so two of them can never
+    /// claim the same contract.
+    reconcile_queue: VecDeque<String>,
+    reconcile_in_flight: Option<String>,
+    /// Every follower contract tied to a match this session.
+    claimed: HashSet<String>,
     /// The last match whose buy failed, and when: a confirmation arriving after that is flagged.
     last_failed: Option<(MatchRecord, u64)>,
     shapes_logged: [bool; 2],
+}
+
+impl Run {
+    /// Another buy of the same contract and stake is still waiting for its answer.
+    fn twin_waiting(&self, match_id: &str) -> bool {
+        let Some(copy) = self.open.get(match_id) else {
+            return false;
+        };
+        let wanted = BoughtContract::of_order(&copy.order);
+        self.open.iter().any(|(id, other)| {
+            id != match_id
+                && self.session.slots().get(id) == Some(&Slot::BuySent)
+                && BoughtContract::of_order(&other.order).same_as(&wanted)
+        })
+    }
 }
 
 struct Engine {
@@ -313,6 +368,20 @@ impl Engine {
             Input::Stop => {
                 if let Some(run) = self.active() {
                     run.session.request_stop();
+                    if let Some(reason) = run.session.stopping() {
+                        let open = run.open.len();
+                        self.notice = Some(finishing_notice(reason, open));
+                    }
+                }
+            }
+            Input::Pause => {
+                if let Some(run) = self.active() {
+                    run.session.pause();
+                }
+            }
+            Input::Resume => {
+                if let Some(run) = self.active() {
+                    run.session.resume();
                 }
             }
             other => {
@@ -343,7 +412,7 @@ impl Engine {
             })
             .map_err(StartError::Storage)?;
 
-        tracing::info!(pattern = %session.pattern(), "session started");
+        tracing::info!(pattern = ?session.pattern().map(ToString::to_string), max_open = session.max_open(), "session started");
         self.notice = None;
         self.run = Some(Run {
             session,
@@ -354,12 +423,11 @@ impl Engine {
             outcomes: OutcomeQueue::default(),
             master_down_since: None,
             follower_connected: true,
-            current: None,
-            current_order: None,
-            reconcile_wanted: false,
-            reconcile_in_flight: false,
-            reconcile_misses: 0,
-            reconcile_errors: 0,
+            started_at: now_millis(),
+            open: BTreeMap::new(),
+            reconcile_queue: VecDeque::new(),
+            reconcile_in_flight: None,
+            claimed: HashSet::new(),
             last_failed: None,
             shapes_logged: [false; 2],
         });
@@ -404,10 +472,28 @@ impl Engine {
             Input::Backfill(result) => self.on_backfill(result),
             Input::BuyDone { match_id, result } => self.on_buy_done(match_id, result),
             Input::FollowerPoc(contract) => self.on_follower_contract(&contract),
-            Input::ResubscribePoc => self.subscribe_follower_contract(),
-            Input::Reconcile => self.reconcile(),
+            Input::ResubscribePoc(match_id) => {
+                if let Some(copy) = self
+                    .run
+                    .as_mut()
+                    .expect("active run")
+                    .open
+                    .get_mut(&match_id)
+                {
+                    copy.subscribed = false;
+                }
+                self.subscribe_follower_contract(&match_id);
+            }
+            Input::Reconcile(match_id) => {
+                self.queue_reconcile(match_id);
+                self.reconcile();
+            }
             Input::Reconciled { match_id, result } => self.on_reconciled(match_id, result),
-            Input::Start { .. } | Input::Stop | Input::Snapshot(_) => unreachable!("handled above"),
+            Input::Start { .. }
+            | Input::Stop
+            | Input::Pause
+            | Input::Resume
+            | Input::Snapshot(_) => unreachable!("handled above"),
         }
     }
 
@@ -422,12 +508,15 @@ impl Engine {
                     Some(MasterEvent::Bought { contract_id }) => {
                         // Never decide on a log that is still missing earlier results.
                         if run.outcomes.has_pending() {
-                            if run.session.phase() == &Phase::Armed {
+                            if run.session.wants_copy() {
                                 self.notice = Some(WAITING_FOR_RESULTS.into());
                             }
                             return;
                         }
                         if !run.session.wants_copy() {
+                            if run.session.matches_now() {
+                                self.notice = skip_notice(&SkipReason::AtCapacity, run.open.len());
+                            }
                             return;
                         }
                         let transaction = message["transaction"].clone();
@@ -511,7 +600,7 @@ impl Engine {
             CopyDecision::Place(order) => *order,
             CopyDecision::Skip(reason) => {
                 tracing::info!(?reason, "pattern matched but the copy was skipped");
-                self.notice = skip_notice(&reason);
+                self.notice = skip_notice(&reason, run.open.len());
                 return;
             }
         };
@@ -548,8 +637,17 @@ impl Engine {
             stake = order.stake,
             "pattern matched; buying"
         );
-        run.current = Some(record);
-        run.current_order = Some((order.clone(), now_secs()));
+        run.open.insert(
+            order.match_id.clone(),
+            OpenCopy {
+                record,
+                order: order.clone(),
+                sent_at: now_secs(),
+                subscribed: false,
+                reconcile_misses: 0,
+                reconcile_errors: 0,
+            },
+        );
         self.spawn_buy(order);
     }
 
@@ -606,52 +704,95 @@ impl Engine {
         match event {
             ClientEvent::Connected { .. } => {
                 run.follower_connected = true;
-                match run.session.phase() {
-                    Phase::FollowerOpen { .. } => self.subscribe_follower_contract(),
-                    Phase::BuyUnknown { .. } if run.reconcile_wanted => self.reconcile(),
-                    _ => {}
+                let mut open = Vec::new();
+                for (match_id, slot) in run.session.slots() {
+                    match slot {
+                        Slot::Open { .. } => open.push(match_id.clone()),
+                        Slot::BuyUnknown => {
+                            if !run.reconcile_queue.contains(match_id)
+                                && run.reconcile_in_flight.as_ref() != Some(match_id)
+                            {
+                                run.reconcile_queue.push_back(match_id.clone());
+                            }
+                        }
+                        Slot::BuySent => {}
+                    }
+                }
+                for match_id in open {
+                    self.subscribe_follower_contract(&match_id);
+                }
+                self.reconcile();
+            }
+            ClientEvent::Disconnected { .. } => {
+                run.follower_connected = false;
+                for copy in run.open.values_mut() {
+                    copy.subscribed = false;
                 }
             }
-            ClientEvent::Disconnected { .. } => run.follower_connected = false,
             ClientEvent::Fatal(error) => self.halt(format!("Follower connection stopped: {error}")),
             ClientEvent::Message(message) => match msg_type(&message) {
                 Some("proposal_open_contract") => {
                     self.on_follower_contract(&message["proposal_open_contract"])
                 }
                 // A buy answer that arrived after its request gave up.
-                Some("buy") => match (
-                    run.session.phase().clone(),
-                    id(&message["buy"]["contract_id"]),
-                ) {
-                    (Phase::BuyUnknown { match_id }, Some(contract_id)) => {
-                        self.accept(&match_id, contract_id)
+                Some("buy") => {
+                    if let Some(contract_id) = id(&message["buy"]["contract_id"]) {
+                        let stake = number(&message["buy"]["buy_price"]);
+                        self.on_stream_buy(contract_id, None, None, stake);
                     }
-                    (_, Some(contract_id)) => self.on_late_confirmation(contract_id, None),
-                    _ => {}
-                },
+                }
                 Some("transaction") => {
                     let transaction = &message["transaction"];
-                    let symbol = transaction["underlying_symbol"].as_str();
-                    if let (Phase::BuyUnknown { match_id }, Some("buy"), Some(contract_id)) = (
-                        run.session.phase().clone(),
-                        transaction["action"].as_str(),
-                        id(&transaction["contract_id"]),
-                    ) && run
-                        .current
-                        .as_ref()
-                        .is_some_and(|c| symbol.is_none_or(|s| s == c.symbol))
-                    {
-                        self.accept(&match_id, contract_id);
-                    } else if transaction["action"].as_str() == Some("buy")
+                    if transaction["action"].as_str() == Some("buy")
                         && let Some(contract_id) = id(&transaction["contract_id"])
                     {
-                        let symbol = symbol.map(str::to_string);
-                        self.on_late_confirmation(contract_id, symbol.as_deref());
+                        let symbol = transaction["underlying_symbol"].as_str();
+                        let contract_type = transaction["contract_type"].as_str();
+                        let stake = number(&transaction["amount"]).map(f64::abs);
+                        self.on_stream_buy(contract_id, symbol, contract_type, stake);
                     }
                 }
                 _ => {}
             },
             ClientEvent::Connecting { .. } => {}
+        }
+    }
+
+    /// The follower stream reported a buy. A contract no match holds yet belongs to the oldest
+    /// unconfirmed buy that looks the same, unless a buy still waiting for its answer could own it.
+    fn on_stream_buy(
+        &mut self,
+        contract_id: String,
+        symbol: Option<&str>,
+        contract_type: Option<&str>,
+        stake: Option<f64>,
+    ) {
+        let run = self.run.as_ref().expect("active run");
+        if run.claimed.contains(&contract_id) {
+            return;
+        }
+        let looks_like = |match_id: &String, copy: &OpenCopy, wanted: &Slot| {
+            run.session.slots().get(match_id) == Some(wanted)
+                && symbol.is_none_or(|s| s == copy.record.symbol)
+                && contract_type.is_none_or(|t| t == copy.record.contract_type)
+                && stake.is_none_or(|p| (p - copy.record.stake).abs() < 0.01)
+        };
+        if run
+            .open
+            .iter()
+            .any(|(match_id, copy)| looks_like(match_id, copy, &Slot::BuySent))
+        {
+            return; // its own answer decides
+        }
+        let oldest_unknown = run
+            .open
+            .iter()
+            .filter(|(match_id, copy)| looks_like(match_id, copy, &Slot::BuyUnknown))
+            .min_by(|a, b| a.1.record.matched_at.total_cmp(&b.1.record.matched_at))
+            .map(|(match_id, _)| match_id.clone());
+        match oldest_unknown {
+            Some(match_id) => self.accept(&match_id, contract_id),
+            None => self.on_late_confirmation(contract_id, symbol),
         }
     }
 
@@ -679,16 +820,16 @@ impl Engine {
                     return;
                 }
                 tracing::warn!(%match_id, %error, "buy outcome unknown; reconciling");
-                run.reconcile_wanted = true;
                 let connected = run.follower_connected;
-                self.update_current(|record| {
+                self.update(&match_id, |record| {
                     record.status = MatchStatus::BuyUnknown;
                     record.message =
                         Some(format!("{error} Checking whether the buy went through…"));
                 });
+                // Disconnected: queued when the follower is back.
                 if connected {
                     let delay = self.config.reconcile_delays[0];
-                    self.later(Input::Reconcile, delay);
+                    self.later(Input::Reconcile(match_id), delay);
                 }
             }
         }
@@ -696,19 +837,22 @@ impl Engine {
 
     fn accept(&mut self, match_id: &str, contract_id: String) {
         let run = self.run.as_mut().expect("active run");
+        if run.claimed.contains(&contract_id) {
+            tracing::error!(%match_id, %contract_id, "contract already belongs to another match; not tied twice");
+            return;
+        }
         if !run.session.on_buy_accepted(match_id, contract_id.clone()) {
             return;
         }
         tracing::info!(%match_id, %contract_id, "follower contract open");
-        run.reconcile_wanted = false;
-        run.reconcile_misses = 0;
-        run.reconcile_errors = 0;
-        self.update_current(|record| {
+        run.claimed.insert(contract_id.clone());
+        run.reconcile_queue.retain(|id| id != match_id);
+        self.update(match_id, |record| {
             record.status = MatchStatus::Open;
             record.follower_contract_id = Some(contract_id);
             record.message = None;
         });
-        self.subscribe_follower_contract();
+        self.subscribe_follower_contract(match_id);
     }
 
     fn fail(&mut self, match_id: &str, reason: String) {
@@ -717,28 +861,35 @@ impl Engine {
             return;
         }
         tracing::warn!(%match_id, %reason, "follower buy failed");
-        run.reconcile_wanted = false;
-        run.reconcile_misses = 0;
-        run.reconcile_errors = 0;
         self.notice = Some(format!("Follower buy failed: {reason}"));
-        self.update_current(|record| {
+        self.update(match_id, |record| {
             record.status = MatchStatus::BuyFailed;
             record.message = Some(reason);
         });
         let run = self.run.as_mut().expect("active run");
-        run.last_failed = run.current.clone().map(|record| (record, now_secs()));
-        self.finish_current();
+        if let Some(copy) = run.open.get(match_id) {
+            run.last_failed = Some((copy.record.clone(), now_secs()));
+        }
+        self.finish(match_id);
     }
 
-    /// Track the open follower contract to settlement. Sent again after every follower reconnect.
-    fn subscribe_follower_contract(&mut self) {
-        let run = self.run.as_ref().expect("active run");
-        let Phase::FollowerOpen { contract_id, .. } = run.session.phase() else {
+    /// Track an open follower contract to settlement. Sent again after every follower reconnect.
+    fn subscribe_follower_contract(&mut self, match_id: &str) {
+        let run = self.run.as_mut().expect("active run");
+        let Some(Slot::Open { contract_id }) = run.session.slots().get(match_id) else {
             return;
         };
+        let Some(copy) = run.open.get_mut(match_id) else {
+            return;
+        };
+        if copy.subscribed {
+            return;
+        }
+        copy.subscribed = true;
         let request = json!({"proposal_open_contract": 1, "contract_id": numeric(contract_id), "subscribe": 1});
         let inputs = self.inputs.clone();
         let retry_delay = self.config.retry_delay;
+        let match_id = match_id.to_string();
 
         self.spawn_request(Role::Follower, request, move |result| match result {
             Ok(message) => Input::FollowerPoc(message["proposal_open_contract"].clone()),
@@ -748,7 +899,7 @@ impl Engine {
                 let inputs = inputs.clone();
                 tokio::spawn(async move {
                     tokio::time::sleep(retry_delay).await;
-                    let _ = inputs.send(Input::ResubscribePoc);
+                    let _ = inputs.send(Input::ResubscribePoc(match_id));
                 });
                 Input::FollowerPoc(Value::Null)
             }
@@ -757,16 +908,15 @@ impl Engine {
 
     fn on_follower_contract(&mut self, contract: &Value) {
         let run = self.run.as_mut().expect("active run");
-        let Phase::FollowerOpen {
-            match_id,
-            contract_id,
-        } = run.session.phase().clone()
-        else {
+        let Some(contract_id) = id(&contract["contract_id"]) else {
             return;
         };
-        if id(&contract["contract_id"]).as_deref() != Some(contract_id.as_str()) {
+        let Some(match_id) = run.session.slots().iter().find_map(|(match_id, slot)| {
+            matches!(slot, Slot::Open { contract_id: c } if *c == contract_id)
+                .then(|| match_id.clone())
+        }) else {
             return;
-        }
+        };
         if !run.shapes_logged[1] {
             run.shapes_logged[1] = true;
             tracing::info!(shape = %shape(contract), "follower contract (POC) shape");
@@ -779,10 +929,13 @@ impl Engine {
         };
 
         tracing::info!(%match_id, profit, win = settlement.win, "follower contract settled");
+        let still_open = run.session.slots().len();
         if let Some(reason) = settlement.stopped {
             self.notice = Some(stop_notice(reason));
+        } else if let Some(reason) = run.session.stopping() {
+            self.notice = Some(finishing_notice(reason, still_open));
         }
-        self.update_current(|record| {
+        self.update(&match_id, |record| {
             record.status = if settlement.win {
                 MatchStatus::Won
             } else {
@@ -790,33 +943,55 @@ impl Engine {
             };
             record.profit = Some(profit);
         });
-        self.finish_current();
+        self.finish(&match_id);
     }
 
-    /// Look for the contract an unknown buy may have opened: open positions first, then closed ones.
+    fn queue_reconcile(&mut self, match_id: String) {
+        let run = self.run.as_mut().expect("active run");
+        if run.session.slots().get(&match_id) == Some(&Slot::BuyUnknown)
+            && !run.reconcile_queue.contains(&match_id)
+            && run.reconcile_in_flight.as_ref() != Some(&match_id)
+        {
+            run.reconcile_queue.push_back(match_id);
+        }
+    }
+
+    /// Search for the contract the next queued unknown buy may have opened: open positions first,
+    /// then closed ones. One search at a time.
     fn reconcile(&mut self) {
-        let run = self.run.as_ref().expect("active run");
-        let (Phase::BuyUnknown { match_id }, Some((order, sent_at))) =
-            (run.session.phase(), &run.current_order)
-        else {
-            return;
-        };
-        if !run.follower_connected || run.reconcile_in_flight {
+        let Engine {
+            run,
+            sink,
+            limiter,
+            inputs,
+            ..
+        } = self;
+        let run = run.as_mut().expect("active run");
+        if !run.follower_connected || run.reconcile_in_flight.is_some() {
             return;
         }
+        let (match_id, order, sent_at) = loop {
+            let Some(match_id) = run.reconcile_queue.pop_front() else {
+                return;
+            };
+            if run.session.slots().get(&match_id) == Some(&Slot::BuyUnknown)
+                && let Some(copy) = run.open.get(&match_id)
+            {
+                break (match_id, copy.order.clone(), copy.sent_at);
+            }
+        };
 
+        let mut taken = sink.known_contracts();
+        taken.extend(run.claimed.iter().cloned());
         let follower = run.follower.clone();
-        let limiter = self.limiter.clone();
-        let inputs = self.inputs.clone();
-        let match_id = match_id.clone();
-        let order = order.clone();
+        let limiter = limiter.clone();
+        let inputs = inputs.clone();
         let since = sent_at.saturating_sub(RECONCILE_SLACK_SECS);
-        self.run.as_mut().expect("active run").reconcile_in_flight = true;
+        run.reconcile_in_flight = Some(match_id.clone());
 
         tokio::spawn(async move {
             let wanted = BoughtContract::of_order(&order);
-            let result =
-                find_bought_contract(&follower, &limiter, &wanted, since, &HashSet::new()).await;
+            let result = find_bought_contract(&follower, &limiter, &wanted, since, &taken).await;
             let _ = inputs.send(Input::Reconciled { match_id, result });
         });
     }
@@ -826,33 +1001,59 @@ impl Engine {
     fn on_reconciled(&mut self, match_id: String, result: Result<Option<String>, DerivError>) {
         let delays = self.config.reconcile_delays.clone();
         let run = self.run.as_mut().expect("active run");
-        run.reconcile_in_flight = false;
+        run.reconcile_in_flight = None;
+        if run.session.slots().get(&match_id) != Some(&Slot::BuyUnknown) {
+            self.reconcile();
+            return;
+        }
+        let claimed_meanwhile = matches!(&result, Ok(Some(c)) if run.claimed.contains(c));
+        let twin_waiting = run.twin_waiting(&match_id);
+        let Some(copy) = run.open.get_mut(&match_id) else {
+            self.reconcile();
+            return;
+        };
 
         match result {
+            // Tied to another match while this search ran: search again, skipping it.
+            Ok(Some(_)) if claimed_meanwhile => {
+                copy.reconcile_misses += 1;
+                if copy.reconcile_misses < delays.len() {
+                    run.reconcile_queue.push_back(match_id);
+                } else {
+                    self.fail(&match_id, NOTHING_FOUND.into());
+                }
+            }
+            // A buy just like this one still waits for its answer, and the contract found may be
+            // its own: look again once that answer is in.
+            Ok(Some(_)) if twin_waiting => self.later(Input::Reconcile(match_id), delays[0]),
             Ok(Some(contract_id)) => self.accept(&match_id, contract_id),
             Ok(None) => {
-                run.reconcile_misses += 1;
-                match delays.get(run.reconcile_misses) {
-                    Some(&delay) => self.later(Input::Reconcile, delay),
-                    None => self.fail(
-                        &match_id,
-                        "Deriv shows no contract for this buy; nothing was opened.".into(),
-                    ),
+                copy.reconcile_misses += 1;
+                match delays.get(copy.reconcile_misses) {
+                    Some(&delay) => self.later(Input::Reconcile(match_id), delay),
+                    None => self.fail(&match_id, NOTHING_FOUND.into()),
                 }
             }
             Err(error) => {
-                run.reconcile_errors += 1;
-                let delay = delays[run.reconcile_errors.min(delays.len() - 1)];
-                tracing::warn!(%error, ?delay, "could not check the unconfirmed buy; retrying");
-                self.later(Input::Reconcile, delay);
+                copy.reconcile_errors += 1;
+                let delay = delays[copy.reconcile_errors.min(delays.len() - 1)];
+                tracing::warn!(%match_id, %error, ?delay, "could not check the unconfirmed buy; retrying");
+                self.later(Input::Reconcile(match_id), delay);
             }
         }
+        self.reconcile();
     }
 
     /// Deriv confirmed a buy after it was declared failed. It cannot be tracked any more, so say so loudly.
     fn on_late_confirmation(&mut self, contract_id: String, symbol: Option<&str>) {
         let run = self.run.as_mut().expect("active run");
-        if run.session.phase() != &Phase::Armed {
+        // While any buy is unresolved, the contract may be its own.
+        if run
+            .session
+            .slots()
+            .values()
+            .any(|slot| !matches!(slot, Slot::Open { .. }))
+        {
             return;
         }
         let Some((record, failed_at)) = &run.last_failed else {
@@ -879,21 +1080,21 @@ impl Engine {
 
     // ─── Helpers ─────────────────────────────────────────────────────────────
 
-    fn update_current(&mut self, change: impl FnOnce(&mut MatchRecord)) {
+    fn update(&mut self, match_id: &str, change: impl FnOnce(&mut MatchRecord)) {
         let run = self.run.as_mut().expect("active run");
-        let Some(record) = run.current.as_mut() else {
+        let Some(copy) = run.open.get_mut(match_id) else {
             return;
         };
-        change(record);
-        if let Err(error) = self.sink.record_match(record) {
+        change(&mut copy.record);
+        if let Err(error) = self.sink.record_match(&copy.record) {
             tracing::error!(%error, "could not record a match update");
         }
     }
 
-    fn finish_current(&mut self) {
+    fn finish(&mut self, match_id: &str) {
         let run = self.run.as_mut().expect("active run");
-        run.current = None;
-        run.current_order = None;
+        run.open.remove(match_id);
+        run.reconcile_queue.retain(|id| id != match_id);
     }
 
     /// Stop the session because a connection is gone for good.
@@ -904,8 +1105,9 @@ impl Engine {
             return;
         };
         run.session.abort(StopReason::ConnectionLost);
-        if run.current.is_some() {
-            self.update_current(|record| {
+        let unfinished: Vec<String> = run.open.keys().cloned().collect();
+        for match_id in unfinished {
+            self.update(&match_id, |record| {
                 record.message = Some(
                     "The session stopped before this trade finished. It still settles on Deriv; check the follower account."
                         .into(),
@@ -949,32 +1151,42 @@ impl Engine {
         let Some(run) = &self.run else {
             return EngineSnapshot {
                 running: false,
-                phase: PhaseView::Idle,
+                state: SessionStateView::Idle,
                 stop_reason: None,
                 pattern: None,
+                pattern_enabled: false,
                 log: String::new(),
                 progress: 0,
                 stats: Stats::default(),
+                open_count: 0,
+                max_open: 0,
+                started_at: None,
                 notice: self.notice.clone(),
             };
         };
 
-        let (phase, stop_reason) = match run.session.phase() {
-            Phase::Armed => (PhaseView::Armed, None),
-            Phase::BuySent { .. } => (PhaseView::BuySent, None),
-            Phase::BuyUnknown { .. } => (PhaseView::BuyUnknown, None),
-            Phase::FollowerOpen { .. } => (PhaseView::Open, None),
-            Phase::Stopped(reason) => (PhaseView::Stopped, Some(*reason)),
+        let session = &run.session;
+        let (state, stop_reason) = match session.state() {
+            SessionState::Stopped(reason) => (SessionStateView::Stopped, Some(*reason)),
+            _ if session.stopping().is_some() => (SessionStateView::Stopping, None),
+            SessionState::Paused => (SessionStateView::Paused, None),
+            SessionState::Armed => (SessionStateView::Armed, None),
         };
 
         EngineSnapshot {
-            running: !run.session.is_stopped(),
-            phase,
+            running: !session.is_stopped(),
+            state,
             stop_reason,
-            pattern: Some(run.session.pattern().to_string()),
-            log: run.session.log().to_string(),
-            progress: run.session.pattern().progress(run.session.log()) as u32,
-            stats: run.session.stats().clone(),
+            pattern: session.pattern().map(ToString::to_string),
+            pattern_enabled: session.pattern().is_some(),
+            log: session.log().to_string(),
+            progress: session
+                .pattern()
+                .map_or(0, |pattern| pattern.progress(session.log()) as u32),
+            stats: session.stats().clone(),
+            open_count: session.slots().len() as u32,
+            max_open: session.max_open() as u32,
+            started_at: Some(run.started_at),
             notice: self.notice.clone(),
         }
     }
@@ -1050,6 +1262,12 @@ impl<'a> BoughtContract<'a> {
             contract_type: &order.contract.contract_type,
             stake: order.stake,
         }
+    }
+
+    fn same_as(&self, other: &BoughtContract) -> bool {
+        self.symbol == other.symbol
+            && self.contract_type == other.contract_type
+            && (self.stake - other.stake).abs() < 0.01
     }
 
     pub fn of_record(record: &'a MatchRecord) -> Self {
@@ -1143,8 +1361,12 @@ pub fn numeric(contract_id: &str) -> Value {
         .unwrap_or_else(|_| json!(contract_id))
 }
 
-fn skip_notice(reason: &SkipReason) -> Option<String> {
+fn skip_notice(reason: &SkipReason, open: usize) -> Option<String> {
     match reason {
+        SkipReason::AtCapacity => Some(format!(
+            "Skipped: {open} {} already open.",
+            if open == 1 { "copy" } else { "copies" }
+        )),
         SkipReason::Filtered => Some(
             "Pattern matched, but the master's trade is outside your symbol or trade-type filter."
                 .into(),
@@ -1152,22 +1374,40 @@ fn skip_notice(reason: &SkipReason) -> Option<String> {
         SkipReason::StopLossBudgetSpent => Some(
             "Pattern matched, but the stop-loss budget left is below the minimum stake.".into(),
         ),
+        SkipReason::LimitReserved => {
+            Some("Skipped: the open copies could already reach the trade or loss limit.".into())
+        }
         SkipReason::NotArmed | SkipReason::NoMatch => None,
     }
 }
 
-fn stop_notice(reason: StopReason) -> String {
+/// What ended (or is ending) the session; `None` for a stop the user asked for.
+fn reason_text(reason: StopReason) -> Option<&'static str> {
     match reason {
-        StopReason::User => "Stopped.",
-        StopReason::MaxWins => "Stopped: win limit reached.",
-        StopReason::MaxLosses => "Stopped: loss limit reached.",
-        StopReason::MaxTrades => "Stopped: trade limit reached.",
-        StopReason::TakeProfit => "Stopped: take profit reached.",
-        StopReason::StopLoss => "Stopped: stop loss reached.",
-        StopReason::MaxMartingale => "Stopped: the last martingale level lost.",
-        StopReason::ConnectionLost => "Stopped: a Deriv connection was lost for good.",
+        StopReason::User => None,
+        StopReason::MaxWins => Some("win limit reached"),
+        StopReason::MaxLosses => Some("loss limit reached"),
+        StopReason::MaxTrades => Some("trade limit reached"),
+        StopReason::TakeProfit => Some("take profit reached"),
+        StopReason::StopLoss => Some("stop loss reached"),
+        StopReason::MaxMartingale => Some("the last martingale level lost"),
+        StopReason::ConnectionLost => Some("a Deriv connection was lost for good"),
     }
-    .into()
+}
+
+fn stop_notice(reason: StopReason) -> String {
+    match reason_text(reason) {
+        Some(text) => format!("Stopped: {text}."),
+        None => "Stopped.".into(),
+    }
+}
+
+fn finishing_notice(reason: StopReason, open: usize) -> String {
+    let trades = if open == 1 { "trade" } else { "trades" };
+    match reason_text(reason) {
+        Some(text) => format!("Stopping: {text}; finishing {open} open {trades}."),
+        None => format!("Stopping: finishing {open} open {trades}."),
+    }
 }
 
 fn now_secs() -> u64 {

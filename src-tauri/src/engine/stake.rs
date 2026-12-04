@@ -96,8 +96,9 @@ impl StakeSettings {
     }
 }
 
-/// Cap the stake to what the stop loss still allows: `stop_loss + session P/L` (no other trade can be
-/// open). `None` means the budget is below the Deriv minimum and the trade must be skipped.
+/// Cap the stake to what the stop loss still allows: `stop_loss + session_profit`, where the caller
+/// passes the realised P/L minus the stakes still open. `None` means the budget is below the Deriv
+/// minimum and the trade must be skipped.
 pub fn fit_to_stop_loss(stake: f64, stop_loss: Option<f64>, session_profit: f64) -> Option<f64> {
     let Some(stop_loss) = stop_loss else {
         return Some(stake);

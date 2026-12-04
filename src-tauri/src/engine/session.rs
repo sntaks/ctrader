@@ -1,12 +1,22 @@
-//! One trading session: the master log, the copy decision and the follower state machine.
+//! One trading session: the master log, the copy decision and the follower copies ("slots").
 //!
 //! ```text
-//! Armed ──master buy, log ends with pattern──▶ BuySent ──ack──▶ FollowerOpen ──settled──▶ Armed | Stopped
-//!                                                 │ drop/timeout                  ▲
-//!                                                 └──────▶ BuyUnknown ──found─────┘  (not found ▶ Armed)
+//! Armed ◀──pause/resume──▶ Paused          (resume clears the log)
+//!   │
+//!   └─master buy, pattern matched (or pattern off), a slot free, limits reserved─▶ new slot
+//!
+//! slot:  BuySent ──ack──▶ Open ──settled──▶ (removed)
+//!           │ drop/timeout   ▲
+//!           └──▶ BuyUnknown ─┘ found        (not found ▶ removed)
+//!
+//! limit hit or stop asked ─▶ Stopping (no new slots) ─last slot gone─▶ Stopped
 //! ```
-//! Exactly one follower trade per match: the log is cleared when the order is issued, and no new
-//! order can be issued until the session is `Armed` again. Pure: the engine does the I/O.
+//! Exactly one follower trade per match: the log is cleared when an order is issued and each
+//! match has its own slot. Wait Finish allows one slot; Just Follow up to `max_open_trades`.
+//! Worst-case limits are reserved at placement, so open slots can never overshoot them.
+//! Pure: the engine does the I/O.
+
+use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use specta::Type;
@@ -15,6 +25,8 @@ use super::contract::CopyContract;
 use super::filter::TradeFilter;
 use super::pattern::{MasterLog, Pattern, PatternError};
 use super::stake::{MIN_STAKE, StakeSettings, Streak, fit_to_stop_loss, round2};
+
+pub const MAX_OPEN_TRADES: u32 = 10;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
@@ -26,22 +38,50 @@ pub struct Limits {
     pub stop_loss: Option<f64>,
 }
 
+/// Wait Finish: one follower trade at a time. Just Follow: copy every match, up to a cap.
+#[derive(Serialize, Deserialize, Type, Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum FollowMode {
+    #[default]
+    WaitFinish,
+    JustFollow,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionSettings {
     pub pattern: String,
+    /// Off: every master buy is copied; the log is still recorded.
+    #[serde(default = "yes")]
+    pub pattern_enabled: bool,
     pub stake: StakeSettings,
     pub filter: TradeFilter,
     pub limits: Limits,
+    #[serde(default)]
+    pub follow_mode: FollowMode,
+    /// Used only in Just Follow.
+    #[serde(default = "three")]
+    pub max_open_trades: u32,
+}
+
+fn yes() -> bool {
+    true
+}
+
+fn three() -> u32 {
+    3
 }
 
 impl Default for SessionSettings {
     fn default() -> Self {
         Self {
             pattern: "1".into(),
+            pattern_enabled: yes(),
             stake: StakeSettings::default(),
             filter: TradeFilter::default(),
             limits: Limits::default(),
+            follow_mode: FollowMode::default(),
+            max_open_trades: three(),
         }
     }
 }
@@ -54,8 +94,9 @@ pub struct FieldError {
 }
 
 impl SessionSettings {
-    /// Every problem at once, for the settings form. Ranges follow the Laravel app.
-    pub fn validate(&self) -> Result<Pattern, Vec<FieldError>> {
+    /// Every problem at once, for the settings form. Ranges follow the Laravel app. The pattern is
+    /// `None` when it is turned off.
+    pub fn validate(&self) -> Result<Option<Pattern>, Vec<FieldError>> {
         let mut errors = Vec::new();
         let mut check = |ok: bool, field: &str, message: String| {
             if !ok {
@@ -67,7 +108,10 @@ impl SessionSettings {
         };
         let s = &self.stake;
 
-        let pattern = Pattern::parse(&self.pattern);
+        let pattern = self
+            .pattern_enabled
+            .then(|| Pattern::parse(&self.pattern))
+            .transpose();
         if let Err(error) = &pattern {
             check(false, "pattern", error.to_string());
         }
@@ -125,6 +169,20 @@ impl SessionSettings {
             );
         }
 
+        if self.follow_mode == FollowMode::JustFollow {
+            // A stake that depends on the last result needs that result before the next trade.
+            check(
+                s.multiplier <= 1.0 && s.max_compound == 0,
+                "followMode",
+                "Martingale and compound need Wait Finish (one open trade).".into(),
+            );
+            check(
+                (1..=MAX_OPEN_TRADES).contains(&self.max_open_trades),
+                "maxOpenTrades",
+                format!("Between 1 and {MAX_OPEN_TRADES}."),
+            );
+        }
+
         match pattern {
             Ok(pattern) if errors.is_empty() => Ok(pattern),
             _ => Err(errors),
@@ -156,19 +214,22 @@ pub enum StopReason {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub enum Phase {
+pub enum SessionState {
     Armed,
-    BuySent {
-        match_id: String,
-    },
-    BuyUnknown {
-        match_id: String,
-    },
-    FollowerOpen {
-        match_id: String,
+    /// The log keeps recording and open slots keep tracking; nothing new is copied.
+    Paused,
+    Stopped(StopReason),
+}
+
+/// One follower copy, from the order until it settles or fails.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Slot {
+    BuySent,
+    /// The buy may have opened a contract: reconciled, never re-sent.
+    BuyUnknown,
+    Open {
         contract_id: String,
     },
-    Stopped(StopReason),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -182,11 +243,15 @@ pub struct MatchOrder {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum SkipReason {
-    /// A follower trade is in progress, or the session has stopped.
+    /// Paused, stopping or stopped.
     NotArmed,
+    /// As many copies are open as the follow mode allows.
+    AtCapacity,
     NoMatch,
     Filtered,
     StopLossBudgetSpent,
+    /// The open copies could already use up the trade or loss limit.
+    LimitReserved,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -210,19 +275,27 @@ pub struct Settlement {
     pub match_id: String,
     pub win: bool,
     pub profit: f64,
+    /// Set when this settlement ended the session.
     pub stopped: Option<StopReason>,
 }
 
 #[derive(Debug)]
 pub struct Session {
     settings: SessionSettings,
-    pattern: Pattern,
-    phase: Phase,
+    /// `None` when the pattern is off: every master buy is a match.
+    pattern: Option<Pattern>,
+    state: SessionState,
+    /// match_id → the follower copy for that match.
+    slots: BTreeMap<String, Slot>,
+    /// match_id → the stake placed, while its slot exists.
+    stakes: BTreeMap<String, f64>,
     /// Outcomes since the last match: what the pattern is matched against.
     log: MasterLog,
     stats: Stats,
     streak: Streak,
     stop_requested: bool,
+    /// The first auto-stop limit reached while copies were still open: kept until the session stops.
+    limit_hit: Option<StopReason>,
 }
 
 impl Session {
@@ -232,24 +305,43 @@ impl Session {
         Ok(Self {
             settings,
             pattern,
-            phase: Phase::Armed,
+            state: SessionState::Armed,
+            slots: BTreeMap::new(),
+            stakes: BTreeMap::new(),
             log: MasterLog::default(),
             stats: Stats::default(),
             streak: Streak::default(),
             stop_requested: false,
+            limit_hit: None,
         })
     }
 
-    pub fn phase(&self) -> &Phase {
-        &self.phase
+    pub fn state(&self) -> &SessionState {
+        &self.state
+    }
+
+    pub fn slots(&self) -> &BTreeMap<String, Slot> {
+        &self.slots
+    }
+
+    /// What the copies not yet settled could lose: the sum of their stakes.
+    pub fn stake_at_risk(&self) -> f64 {
+        round2(self.stakes.values().sum())
+    }
+
+    pub fn max_open(&self) -> usize {
+        match self.settings.follow_mode {
+            FollowMode::WaitFinish => 1,
+            FollowMode::JustFollow => self.settings.max_open_trades as usize,
+        }
     }
 
     pub fn log(&self) -> &MasterLog {
         &self.log
     }
 
-    pub fn pattern(&self) -> &Pattern {
-        &self.pattern
+    pub fn pattern(&self) -> Option<&Pattern> {
+        self.pattern.as_ref()
     }
 
     pub fn stats(&self) -> &Stats {
@@ -257,10 +349,38 @@ impl Session {
     }
 
     pub fn is_stopped(&self) -> bool {
-        matches!(self.phase, Phase::Stopped(_))
+        matches!(self.state, SessionState::Stopped(_))
     }
 
-    /// Master outcomes keep being recorded while a follower trade is open.
+    /// Why the session will stop once its open copies finish; `None` while it may still copy, and
+    /// once it has stopped.
+    pub fn stopping(&self) -> Option<StopReason> {
+        if self.is_stopped() {
+            return None;
+        }
+        self.limit_hit
+            .or(self.stop_requested.then_some(StopReason::User))
+    }
+
+    pub fn pause(&mut self) -> bool {
+        if self.state != SessionState::Armed || self.stopping().is_some() {
+            return false;
+        }
+        self.state = SessionState::Paused;
+        true
+    }
+
+    /// Back to copying. The log is cleared, so outcomes from the pause never trigger a copy.
+    pub fn resume(&mut self) -> bool {
+        if self.state != SessionState::Paused {
+            return false;
+        }
+        self.state = SessionState::Armed;
+        self.log.clear();
+        true
+    }
+
+    /// Master outcomes keep being recorded while copies are open and while paused.
     pub fn on_master_outcome(&mut self, win: bool) {
         if self.is_stopped() {
             return;
@@ -270,15 +390,23 @@ impl Session {
 
     /// Whether a master buy right now could become a copy: worth fetching its contract details.
     pub fn wants_copy(&self) -> bool {
-        self.phase == Phase::Armed && self.pattern.matches(&self.log)
+        self.matches_now() && self.slots.len() < self.max_open()
     }
 
-    /// Decide on copying a master buy. On `Place` the log is cleared and the session waits for the buy result.
+    /// Armed and the pattern matches (or is off), whether or not a slot is free.
+    pub fn matches_now(&self) -> bool {
+        self.copying() && self.pattern_matches()
+    }
+
+    /// Decide on copying a master buy. On `Place` the log is cleared and a slot waits for the buy result.
     pub fn on_master_contract(&mut self, contract: CopyContract, match_id: String) -> CopyDecision {
-        if self.phase != Phase::Armed {
+        if !self.copying() {
             return CopyDecision::Skip(SkipReason::NotArmed);
         }
-        if !self.pattern.matches(&self.log) {
+        if self.slots.len() >= self.max_open() {
+            return CopyDecision::Skip(SkipReason::AtCapacity);
+        }
+        if !self.pattern_matches() {
             return CopyDecision::Skip(SkipReason::NoMatch);
         }
         if !self
@@ -289,40 +417,52 @@ impl Session {
             return CopyDecision::Skip(SkipReason::Filtered);
         }
 
+        let l = &self.settings.limits;
+        let open = self.slots.len() as u32;
+        if l.max_trades
+            .is_some_and(|max| self.stats.trades + open >= max)
+            || l.max_losses
+                .is_some_and(|max| self.stats.losses + open >= max)
+        {
+            return CopyDecision::Skip(SkipReason::LimitReserved);
+        }
+
         let stake = self
             .settings
             .stake
             .stake_for(self.streak, contract.buy_price);
-        let Some(stake) =
-            fit_to_stop_loss(stake, self.settings.limits.stop_loss, self.stats.profit)
-        else {
+        let Some(stake) = fit_to_stop_loss(
+            stake,
+            l.stop_loss,
+            round2(self.stats.profit - self.stake_at_risk()),
+        ) else {
             return CopyDecision::Skip(SkipReason::StopLossBudgetSpent);
         };
 
         let order = MatchOrder {
             match_id: match_id.clone(),
             log_snapshot: self.log.to_string(),
-            pattern: self.pattern.to_string(),
+            pattern: self
+                .pattern
+                .as_ref()
+                .map(Pattern::to_string)
+                .unwrap_or_default(),
             contract,
             stake,
         };
         self.log.clear();
         self.stats.matches += 1;
-        self.phase = Phase::BuySent { match_id };
+        self.slots.insert(match_id.clone(), Slot::BuySent);
+        self.stakes.insert(match_id, stake);
 
         CopyDecision::Place(Box::new(order))
     }
 
     /// Deriv confirmed the follower buy (directly, or found it while reconciling an unknown buy).
     pub fn on_buy_accepted(&mut self, match_id: &str, contract_id: String) -> bool {
-        match &self.phase {
-            Phase::BuySent { match_id: id } | Phase::BuyUnknown { match_id: id }
-                if id == match_id =>
-            {
-                self.phase = Phase::FollowerOpen {
-                    match_id: match_id.into(),
-                    contract_id,
-                };
+        match self.slots.get_mut(match_id) {
+            Some(slot @ (Slot::BuySent | Slot::BuyUnknown)) => {
+                *slot = Slot::Open { contract_id };
                 true
             }
             _ => false,
@@ -331,11 +471,9 @@ impl Session {
 
     /// The buy's outcome is unknown (socket lost or no answer): it must be reconciled, never re-sent.
     pub fn on_buy_unknown(&mut self, match_id: &str) -> bool {
-        match &self.phase {
-            Phase::BuySent { match_id: id } if id == match_id => {
-                self.phase = Phase::BuyUnknown {
-                    match_id: match_id.into(),
-                };
+        match self.slots.get_mut(match_id) {
+            Some(slot @ Slot::BuySent) => {
+                *slot = Slot::BuyUnknown;
                 true
             }
             _ => false,
@@ -344,26 +482,22 @@ impl Session {
 
     /// Deriv refused the buy, or reconciling showed no contract was opened.
     pub fn on_buy_failed(&mut self, match_id: &str) -> bool {
-        match &self.phase {
-            Phase::BuySent { match_id: id } | Phase::BuyUnknown { match_id: id }
-                if id == match_id =>
-            {
-                self.phase = if self.stop_requested {
-                    Phase::Stopped(StopReason::User)
-                } else {
-                    Phase::Armed
-                };
-                true
-            }
-            _ => false,
+        if !matches!(
+            self.slots.get(match_id),
+            Some(Slot::BuySent | Slot::BuyUnknown)
+        ) {
+            return false;
         }
+        self.remove_slot(match_id);
+        self.stop_if_done();
+        true
     }
 
     pub fn on_follower_settled(&mut self, match_id: &str, profit: f64) -> Option<Settlement> {
-        match &self.phase {
-            Phase::FollowerOpen { match_id: id, .. } if id == match_id => {}
-            _ => return None,
+        if !matches!(self.slots.get(match_id), Some(Slot::Open { .. })) {
+            return None;
         }
+        self.remove_slot(match_id);
 
         let win = profit > 0.0;
         self.stats.trades += 1;
@@ -382,35 +516,56 @@ impl Session {
             };
         }
 
-        let stopped = self
-            .limit_reached()
-            .or(self.stop_requested.then_some(StopReason::User));
-        self.phase = match stopped {
-            Some(reason) => Phase::Stopped(reason),
-            None => Phase::Armed,
-        };
+        if self.limit_hit.is_none() {
+            self.limit_hit = self.limit_reached();
+        }
 
         Some(Settlement {
             match_id: match_id.into(),
             win,
             profit,
-            stopped,
+            stopped: self.stop_if_done(),
         })
     }
 
-    /// Stop now when idle; with a follower trade in flight, finish tracking it first.
+    /// Stop now when nothing is open; otherwise copy nothing new and stop once the open copies finish.
     pub fn request_stop(&mut self) {
-        self.stop_requested = true;
-        if self.phase == Phase::Armed {
-            self.phase = Phase::Stopped(StopReason::User);
+        if self.is_stopped() {
+            return;
         }
+        self.stop_requested = true;
+        self.stop_if_done();
     }
 
     /// End the session now, even mid-trade: used when a connection is gone for good. An open
     /// contract still settles on Deriv; it is just no longer tracked here.
     pub fn abort(&mut self, reason: StopReason) {
         self.stop_requested = true;
-        self.phase = Phase::Stopped(reason);
+        self.state = SessionState::Stopped(reason);
+    }
+
+    /// Armed, with no stop pending.
+    fn copying(&self) -> bool {
+        self.state == SessionState::Armed && self.stopping().is_none()
+    }
+
+    fn pattern_matches(&self) -> bool {
+        self.pattern.as_ref().is_none_or(|p| p.matches(&self.log))
+    }
+
+    fn remove_slot(&mut self, match_id: &str) {
+        self.slots.remove(match_id);
+        self.stakes.remove(match_id);
+    }
+
+    /// Stop once a stop is pending and no copy is left to track. Returns the reason when it stopped.
+    fn stop_if_done(&mut self) -> Option<StopReason> {
+        let reason = self.stopping()?;
+        if !self.slots.is_empty() {
+            return None;
+        }
+        self.state = SessionState::Stopped(reason);
+        Some(reason)
     }
 
     /// The first auto-stop limit reached, checked after every settled follower trade.
@@ -456,6 +611,14 @@ mod tests {
         }
     }
 
+    fn just_follow(pattern: &str, max_open: u32) -> SessionSettings {
+        SessionSettings {
+            follow_mode: FollowMode::JustFollow,
+            max_open_trades: max_open,
+            ..settings(pattern)
+        }
+    }
+
     fn contract(symbol: &str, contract_type: &str) -> CopyContract {
         CopyContract {
             contract_id: "m1".into(),
@@ -495,6 +658,14 @@ mod tests {
         place(session, match_id);
         assert!(session.on_buy_accepted(match_id, format!("f-{match_id}")));
         session.on_follower_settled(match_id, profit).unwrap()
+    }
+
+    fn is_idle(session: &Session) -> bool {
+        session.state() == &SessionState::Armed && session.slots().is_empty()
+    }
+
+    fn is_open(session: &Session, match_id: &str) -> bool {
+        matches!(session.slots()[match_id], Slot::Open { .. })
     }
 
     #[test]
@@ -545,12 +716,7 @@ mod tests {
         assert_eq!(order.pattern, "101");
         assert_eq!(order.stake, 1.0);
         assert!(session.log().is_empty(), "the log is cleared on a match");
-        assert_eq!(
-            session.phase(),
-            &Phase::BuySent {
-                match_id: "match-1".into()
-            }
-        );
+        assert_eq!(session.slots()["match-1"], Slot::BuySent);
     }
 
     #[test]
@@ -587,11 +753,12 @@ mod tests {
         place(&mut session, "a");
 
         feed(&mut session, "1");
-        assert_eq!(skip(&mut session), SkipReason::NotArmed, "buy sent");
+        assert_eq!(skip(&mut session), SkipReason::AtCapacity, "buy sent");
         session.on_buy_unknown("a");
-        assert_eq!(skip(&mut session), SkipReason::NotArmed, "buy unknown");
+        assert_eq!(skip(&mut session), SkipReason::AtCapacity, "buy unknown");
         session.on_buy_accepted("a", "f1".into());
-        assert_eq!(skip(&mut session), SkipReason::NotArmed, "trade open");
+        assert_eq!(skip(&mut session), SkipReason::AtCapacity, "trade open");
+        assert!(!session.wants_copy());
     }
 
     #[test]
@@ -619,6 +786,11 @@ mod tests {
         assert!(session.on_buy_accepted("a", "f".into()));
         assert_eq!(session.on_follower_settled("other", 1.0), None);
         assert!(!session.on_buy_failed("a"), "an open trade cannot fail");
+        assert!(
+            !session.on_buy_unknown("a"),
+            "an open trade cannot become unknown"
+        );
+        assert!(is_open(&session, "a"));
     }
 
     #[test]
@@ -634,7 +806,7 @@ mod tests {
         place(&mut session, "b");
         session.on_buy_unknown("b");
         assert!(session.on_buy_failed("b"));
-        assert_eq!(session.phase(), &Phase::Armed);
+        assert!(is_idle(&session));
         assert_eq!(session.stats().trades, 0, "a failed buy is not a trade");
         assert_eq!(session.stats().matches, 1);
     }
@@ -779,7 +951,7 @@ mod tests {
                 complete(&mut session, "b", profits[1]).stopped,
                 Some(expected)
             );
-            assert_eq!(session.phase(), &Phase::Stopped(expected));
+            assert_eq!(session.state(), &SessionState::Stopped(expected));
         }
     }
 
@@ -812,16 +984,15 @@ mod tests {
         session.on_buy_accepted("a", "f".into());
 
         session.request_stop();
-        assert!(
-            matches!(session.phase(), Phase::FollowerOpen { .. }),
-            "still tracking the open trade"
-        );
+        assert!(is_open(&session, "a"), "still tracking the open trade");
+        assert_eq!(session.stopping(), Some(StopReason::User));
         feed(&mut session, "1");
         assert_eq!(skip(&mut session), SkipReason::NotArmed);
 
         let settled = session.on_follower_settled("a", 1.0).unwrap();
         assert_eq!(settled.stopped, Some(StopReason::User));
         assert_eq!(session.stats().wins, 1, "the trade still counts");
+        assert_eq!(session.stopping(), None);
     }
 
     #[test]
@@ -849,7 +1020,7 @@ mod tests {
     fn stopping_while_idle_is_immediate_and_freezes_the_log() {
         let mut session = Session::start(settings("1")).unwrap();
         session.request_stop();
-        assert_eq!(session.phase(), &Phase::Stopped(StopReason::User));
+        assert_eq!(session.state(), &SessionState::Stopped(StopReason::User));
 
         feed(&mut session, "1");
         assert!(session.log().is_empty());
@@ -864,6 +1035,301 @@ mod tests {
         session.on_buy_unknown("a");
         session.request_stop();
         session.on_buy_failed("a");
-        assert_eq!(session.phase(), &Phase::Stopped(StopReason::User));
+        assert_eq!(session.state(), &SessionState::Stopped(StopReason::User));
+    }
+
+    // ─── Slots, pause, optional pattern, reserved limits ─────────────────────
+
+    #[test]
+    fn just_follow_places_up_to_max_open() {
+        let mut session = Session::start(just_follow("1", 2)).unwrap();
+        assert_eq!(session.max_open(), 2);
+
+        feed(&mut session, "1");
+        place(&mut session, "a");
+        feed(&mut session, "1");
+        place(&mut session, "b");
+        feed(&mut session, "1");
+        assert!(!session.wants_copy());
+        assert_eq!(skip(&mut session), SkipReason::AtCapacity);
+        assert_eq!(session.slots().len(), 2);
+    }
+
+    #[test]
+    fn wait_finish_allows_one_open() {
+        let mut session = Session::start(settings("1")).unwrap();
+        assert_eq!(session.max_open(), 1);
+        feed(&mut session, "1");
+        place(&mut session, "a");
+        session.on_buy_accepted("a", "f".into());
+
+        feed(&mut session, "1");
+        assert_eq!(skip(&mut session), SkipReason::AtCapacity);
+    }
+
+    #[test]
+    fn pause_blocks_copies_and_keeps_log() {
+        let mut session = Session::start(settings("1")).unwrap();
+        assert!(session.pause());
+        assert_eq!(session.state(), &SessionState::Paused);
+
+        feed(&mut session, "1");
+        assert_eq!(session.log().to_string(), "1");
+        assert!(!session.wants_copy());
+        assert_eq!(skip(&mut session), SkipReason::NotArmed);
+
+        assert!(session.resume());
+        assert!(session.log().is_empty(), "resume clears the log");
+        assert_eq!(session.state(), &SessionState::Armed);
+        assert!(!session.resume(), "already armed");
+    }
+
+    #[test]
+    fn pattern_off_copies_every_buy() {
+        let mut session = Session::start(SessionSettings {
+            pattern_enabled: false,
+            ..settings("1")
+        })
+        .unwrap();
+        assert!(session.pattern().is_none());
+        assert!(session.wants_copy());
+        let order = place(&mut session, "a");
+        assert_eq!(order.log_snapshot, "");
+        assert_eq!(order.pattern, "");
+    }
+
+    #[test]
+    fn pattern_off_ignores_an_invalid_pattern() {
+        assert!(
+            Session::start(SessionSettings {
+                pattern_enabled: false,
+                ..settings("")
+            })
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn pattern_off_still_clears_the_log_on_a_copy() {
+        let mut session = Session::start(SessionSettings {
+            pattern_enabled: false,
+            ..settings("1")
+        })
+        .unwrap();
+        feed(&mut session, "10");
+        assert_eq!(place(&mut session, "a").log_snapshot, "10");
+        assert!(session.log().is_empty());
+    }
+
+    #[test]
+    fn stop_loss_reserves_open_stakes() {
+        let mut session = Session::start(SessionSettings {
+            stake: StakeSettings {
+                stake: 6.0,
+                max_stake: 50.0,
+                ..Default::default()
+            },
+            limits: Limits {
+                stop_loss: Some(10.0),
+                ..Default::default()
+            },
+            ..just_follow("1", 3)
+        })
+        .unwrap();
+
+        feed(&mut session, "1");
+        assert_eq!(place(&mut session, "a").stake, 6.0);
+        feed(&mut session, "1");
+        assert_eq!(place(&mut session, "b").stake, 4.0);
+        assert_eq!(session.stake_at_risk(), 10.0);
+        feed(&mut session, "1");
+        assert_eq!(skip(&mut session), SkipReason::StopLossBudgetSpent);
+    }
+
+    #[test]
+    fn max_trades_reserves_open_copies() {
+        let mut session = Session::start(SessionSettings {
+            limits: Limits {
+                max_trades: Some(2),
+                ..Default::default()
+            },
+            ..just_follow("1", 3)
+        })
+        .unwrap();
+
+        feed(&mut session, "1");
+        place(&mut session, "a");
+        feed(&mut session, "1");
+        place(&mut session, "b");
+        feed(&mut session, "1");
+        assert_eq!(skip(&mut session), SkipReason::LimitReserved);
+    }
+
+    #[test]
+    fn max_losses_reserves_open_copies() {
+        let mut session = Session::start(SessionSettings {
+            limits: Limits {
+                max_losses: Some(1),
+                ..Default::default()
+            },
+            ..just_follow("1", 3)
+        })
+        .unwrap();
+
+        feed(&mut session, "1");
+        place(&mut session, "a");
+        feed(&mut session, "1");
+        assert_eq!(skip(&mut session), SkipReason::LimitReserved);
+    }
+
+    #[test]
+    fn limit_hit_with_open_copies_stops_after_last_settles() {
+        let mut session = Session::start(SessionSettings {
+            limits: Limits {
+                max_trades: Some(2),
+                ..Default::default()
+            },
+            ..just_follow("1", 2)
+        })
+        .unwrap();
+        feed(&mut session, "1");
+        place(&mut session, "a");
+        feed(&mut session, "1");
+        place(&mut session, "b");
+        session.on_buy_accepted("a", "fa".into());
+        session.on_buy_accepted("b", "fb".into());
+
+        let a = session.on_follower_settled("a", -1.0).unwrap();
+        assert_eq!(a.stopped, None);
+        assert!(!session.is_stopped());
+
+        let b = session.on_follower_settled("b", 1.0).unwrap();
+        assert_eq!(b.stopped, Some(StopReason::MaxTrades));
+        assert_eq!(
+            session.state(),
+            &SessionState::Stopped(StopReason::MaxTrades)
+        );
+    }
+
+    #[test]
+    fn take_profit_with_open_copies_stops_after_last_settles() {
+        let mut session = Session::start(SessionSettings {
+            limits: Limits {
+                take_profit: Some(1.0),
+                ..Default::default()
+            },
+            ..just_follow("1", 2)
+        })
+        .unwrap();
+        feed(&mut session, "1");
+        place(&mut session, "a");
+        feed(&mut session, "1");
+        place(&mut session, "b");
+        session.on_buy_accepted("a", "fa".into());
+        session.on_buy_accepted("b", "fb".into());
+
+        assert_eq!(session.on_follower_settled("a", 5.0).unwrap().stopped, None);
+        assert_eq!(session.stopping(), Some(StopReason::TakeProfit));
+        feed(&mut session, "1");
+        assert!(!session.wants_copy());
+        assert_eq!(skip(&mut session), SkipReason::NotArmed);
+        assert!(!session.is_stopped());
+
+        // The first stop reason reached is kept, whatever B does.
+        // B's loss takes the profit back under the take profit: the reason stays latched.
+        let b = session.on_follower_settled("b", -4.5).unwrap();
+        assert_eq!(session.stats().profit, 0.5);
+        assert_eq!(b.stopped, Some(StopReason::TakeProfit));
+        assert_eq!(
+            session.state(),
+            &SessionState::Stopped(StopReason::TakeProfit)
+        );
+    }
+
+    #[test]
+    fn martingale_with_just_follow_is_rejected() {
+        let martingale = SessionSettings {
+            stake: StakeSettings {
+                multiplier: 2.0,
+                ..Default::default()
+            },
+            ..just_follow("1", 2)
+        };
+        let compound = SessionSettings {
+            stake: StakeSettings {
+                max_compound: 2,
+                ..Default::default()
+            },
+            ..just_follow("1", 2)
+        };
+        for bad in [martingale, compound] {
+            let errors = bad.validate().unwrap_err();
+            assert_eq!(errors.len(), 1);
+            assert_eq!(errors[0].field, "followMode");
+            assert_eq!(
+                errors[0].message,
+                "Martingale and compound need Wait Finish (one open trade)."
+            );
+        }
+        assert!(
+            SessionSettings {
+                stake: StakeSettings {
+                    multiplier: 2.0,
+                    ..Default::default()
+                },
+                ..settings("1")
+            }
+            .validate()
+            .is_ok(),
+            "fine with Wait Finish"
+        );
+    }
+
+    #[test]
+    fn max_open_trades_must_be_between_1_and_10_in_just_follow() {
+        for bad in [0, 11] {
+            let errors = just_follow("1", bad).validate().unwrap_err();
+            assert_eq!(errors[0].field, "maxOpenTrades");
+        }
+        assert!(just_follow("1", 10).validate().is_ok());
+    }
+
+    #[test]
+    fn stop_with_open_copies_waits() {
+        let mut session = Session::start(just_follow("1", 2)).unwrap();
+        feed(&mut session, "1");
+        place(&mut session, "a");
+        session.on_buy_accepted("a", "fa".into());
+
+        session.request_stop();
+        assert!(!session.is_stopped());
+        feed(&mut session, "1");
+        assert_eq!(skip(&mut session), SkipReason::NotArmed);
+
+        let settled = session.on_follower_settled("a", 1.0).unwrap();
+        assert_eq!(settled.stopped, Some(StopReason::User));
+        assert_eq!(session.state(), &SessionState::Stopped(StopReason::User));
+    }
+
+    #[test]
+    fn a_stop_while_paused_with_nothing_open_is_immediate() {
+        let mut session = Session::start(settings("1")).unwrap();
+        session.pause();
+        session.request_stop();
+        assert_eq!(session.state(), &SessionState::Stopped(StopReason::User));
+    }
+
+    #[test]
+    fn old_settings_load_with_the_new_defaults() {
+        let old = serde_json::json!({
+            "pattern": "10",
+            "stake": StakeSettings::default(),
+            "filter": TradeFilter::default(),
+            "limits": Limits::default(),
+        });
+        let settings: SessionSettings = serde_json::from_value(old).unwrap();
+        assert!(settings.pattern_enabled);
+        assert_eq!(settings.follow_mode, FollowMode::WaitFinish);
+        assert_eq!(settings.max_open_trades, 3);
     }
 }

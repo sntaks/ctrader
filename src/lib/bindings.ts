@@ -104,25 +104,37 @@ export type EngineSnapshot = EngineSnapshot_Serialize | EngineSnapshot_Deseriali
 
 export type EngineSnapshot_Deserialize = {
 	running: boolean,
-	phase: PhaseView,
+	state: SessionStateView,
 	stopReason?: StopReason | null,
 	pattern?: string | null,
+	patternEnabled: boolean,
 	log: string,
 	/**  How much of the pattern the log has built (for highlighting). */
 	progress: number,
 	stats: Stats,
+	/**  Follower copies not settled yet (bought, being bought or being checked). */
+	openCount: number,
+	maxOpen: number,
+	/**  Unix milliseconds. */
+	startedAt?: number | null,
 	notice?: string | null,
 };
 
 export type EngineSnapshot_Serialize = {
 	running: boolean,
-	phase: PhaseView,
+	state: SessionStateView,
 	stopReason: StopReason | null,
 	pattern: string | null,
+	patternEnabled: boolean,
 	log: string,
 	/**  How much of the pattern the log has built (for highlighting). */
 	progress: number,
 	stats: Stats,
+	/**  Follower copies not settled yet (bought, being bought or being checked). */
+	openCount: number,
+	maxOpen: number,
+	/**  Unix milliseconds. */
+	startedAt: number | null,
 	notice: string | null,
 };
 
@@ -130,6 +142,9 @@ export type FieldError = {
 	field: string,
 	message: string,
 };
+
+/**  Wait Finish: one follower trade at a time. Just Follow: copy every match, up to a cap. */
+export type FollowMode = "waitFinish" | "justFollow";
 
 export type Limits = Limits_Serialize | Limits_Deserialize;
 
@@ -197,25 +212,37 @@ export type MaxMartingaleAction =
 /**  Keep trading at the last martingale level. */
 "continue";
 
-export type PhaseView = "idle" | "armed" | "buySent" | "buyUnknown" | "open" | "stopped";
-
 export type Role = "master" | "follower";
 
 export type SessionSettings = SessionSettings_Serialize | SessionSettings_Deserialize;
 
 export type SessionSettings_Deserialize = {
 	pattern: string,
+	/**  Off: every master buy is copied; the log is still recorded. */
+	patternEnabled?: boolean,
 	stake: StakeSettings,
 	filter: TradeFilter,
 	limits: Limits_Deserialize,
+	followMode?: FollowMode,
+	/**  Used only in Just Follow. */
+	maxOpenTrades?: number,
 };
 
 export type SessionSettings_Serialize = {
 	pattern: string,
+	/**  Off: every master buy is copied; the log is still recorded. */
+	patternEnabled: boolean,
 	stake: StakeSettings,
 	filter: TradeFilter,
 	limits: Limits_Serialize,
+	followMode: FollowMode,
+	/**  Used only in Just Follow. */
+	maxOpenTrades: number,
 };
+
+export type SessionStateView = "idle" | "armed" | "paused" | 
+/**  A limit was hit or a stop asked for: no new copies, the open ones finish first. */
+"stopping" | "stopped";
 
 export type StakeSettings = {
 	stake: number | null,

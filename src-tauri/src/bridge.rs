@@ -1,5 +1,6 @@
 //! Engine output to the UI and the history database.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -71,5 +72,14 @@ impl EngineSink for TauriSink {
             .map_err(|e| e.to_string())?;
         let _ = MatchChanged(record.clone()).emit(&self.app);
         Ok(())
+    }
+
+    fn known_contracts(&mut self) -> HashSet<String> {
+        self.history
+            .known_follower_contracts()
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, "could not read the follower contracts already tied to matches");
+                HashSet::new()
+            })
     }
 }

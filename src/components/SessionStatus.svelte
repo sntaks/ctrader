@@ -1,6 +1,6 @@
 <script lang="ts">
   import type { Limits } from "../lib/bindings";
-  import { engine, phaseLabel } from "../lib/engine.svelte";
+  import { engine, stateLabel } from "../lib/engine.svelte";
   import { form } from "../lib/settings.svelte";
 
   const snapshot = $derived(engine.snapshot);
@@ -12,9 +12,8 @@
     idle: "bg-muted",
     stopped: "bg-muted",
     armed: "bg-win",
-    buySent: "bg-match animate-pulse",
-    buyUnknown: "bg-match animate-pulse",
-    open: "bg-match",
+    paused: "bg-muted",
+    stopping: "bg-match animate-pulse",
   };
 
   /** The auto-stop limits that are set, with how far the session has come. */
@@ -32,8 +31,8 @@
 
 <section class="space-y-4">
   <div class="flex items-center gap-2.5">
-    <span class="size-2.5 rounded-full {dot[snapshot.phase]}"></span>
-    <span class="text-base font-medium">{phaseLabel[snapshot.phase]}</span>
+    <span class="size-2.5 rounded-full {dot[snapshot.state]}"></span>
+    <span class="text-base font-medium">{stateLabel[snapshot.state]}</span>
     {#if snapshot.notice}
       <span class="h-4 w-px bg-line"></span>
       <span class="truncate text-sm text-ink/80" title={snapshot.notice}>{snapshot.notice}</span>

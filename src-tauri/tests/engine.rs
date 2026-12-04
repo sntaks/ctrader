@@ -10,10 +10,10 @@ use deriv_copy_trader_lib::deriv::limiter::RateLimiter;
 use deriv_copy_trader_lib::deriv::{ClientConfig, ClientHandle, DerivConfig, RestClient};
 use deriv_copy_trader_lib::engine::outcomes::Outcome;
 use deriv_copy_trader_lib::engine::runner::{
-    EngineConfig, EngineHandle, EngineSink, EngineSnapshot, MatchRecord, MatchStatus, PhaseView,
-    SessionStart, StartError,
+    EngineConfig, EngineHandle, EngineSink, EngineSnapshot, MatchRecord, MatchStatus, SessionStart,
+    SessionStateView, StartError,
 };
-use deriv_copy_trader_lib::engine::session::{Limits, SessionSettings, StopReason};
+use deriv_copy_trader_lib::engine::session::{FollowMode, Limits, SessionSettings, StopReason};
 use deriv_copy_trader_lib::role::Role;
 use mock_deriv::{BuyMode, Mock};
 use serde_json::{Value, json};
@@ -263,7 +263,10 @@ async fn copies_the_next_master_buy_after_a_match_and_settles_it() {
     let snapshot = h
         .snapshot_where(|s| s.stats.trades == 1, "stats updated")
         .await;
-    assert_eq!((snapshot.phase, snapshot.stats.wins), (PhaseView::Armed, 1));
+    assert_eq!(
+        (snapshot.state, snapshot.stats.wins),
+        (SessionStateView::Armed, 1)
+    );
 }
 
 #[tokio::test]
@@ -341,7 +344,7 @@ async fn a_rejected_buy_fails_the_match_and_rearms() {
     assert!(failed.message.unwrap().contains("enough balance"));
     let snapshot = h
         .snapshot_where(
-            |s| s.phase == PhaseView::Armed && s.log.is_empty(),
+            |s| s.state == SessionStateView::Armed && s.log.is_empty(),
             "re-armed",
         )
         .await;
@@ -408,7 +411,7 @@ async fn an_auto_stop_limit_ends_the_session_after_settlement() {
         .settle(open.follower_contract_id.unwrap().parse().unwrap(), 0.9);
 
     let snapshot = h
-        .snapshot_where(|s| s.phase == PhaseView::Stopped, "stopped")
+        .snapshot_where(|s| s.state == SessionStateView::Stopped, "stopped")
         .await;
     assert_eq!(snapshot.stop_reason, Some(StopReason::MaxTrades));
     assert!(!snapshot.running && !h.engine.is_running());
@@ -426,7 +429,10 @@ async fn stop_mid_trade_waits_for_settlement() {
     h.mock
         .settle(open.follower_contract_id.unwrap().parse().unwrap(), 0.9);
     let snapshot = h
-        .snapshot_where(|s| s.phase == PhaseView::Stopped, "stopped after settling")
+        .snapshot_where(
+            |s| s.state == SessionStateView::Stopped,
+            "stopped after settling",
+        )
         .await;
     assert_eq!(
         (snapshot.stop_reason, snapshot.stats.wins),
@@ -527,7 +533,7 @@ async fn records_the_session_its_master_results_and_its_end() {
                     stopping = true;
                     h.engine.stop();
                 }
-                Out::Snapshot(s) if s.phase == PhaseView::Stopped => break,
+                Out::Snapshot(s) if s.state == SessionStateView::Stopped => break,
                 _ => {}
             }
         }
@@ -556,4 +562,143 @@ async fn does_not_start_a_session_it_cannot_save() {
     let (h, started) = launch(settings("1"), true).await;
     assert!(matches!(started, Err(StartError::Storage(_))));
     assert!(!h.engine.is_running());
+}
+
+fn just_follow(pattern: &str, max_open: u32) -> SessionSettings {
+    SessionSettings {
+        follow_mode: FollowMode::JustFollow,
+        max_open_trades: max_open,
+        ..settings(pattern)
+    }
+}
+
+#[tokio::test]
+async fn just_follow_opens_a_second_copy_while_the_first_is_open() {
+    let mut h = start(just_follow("1", 2)).await;
+    let a = h.open_match().await;
+    let b = h.open_match().await;
+    assert_ne!(a.match_id, b.match_id);
+    assert_ne!(a.follower_contract_id, b.follower_contract_id);
+    assert_eq!(h.mock.buys.load(Ordering::SeqCst), 2);
+
+    let open = h.engine.snapshot().await.unwrap();
+    assert_eq!((open.open_count, open.max_open), (2, 2));
+
+    for (record, profit) in [(a, 0.9), (b, -1.0)] {
+        h.mock.settle(
+            record.follower_contract_id.unwrap().parse().unwrap(),
+            profit,
+        );
+    }
+    let snapshot = h
+        .snapshot_where(|s| s.stats.trades == 2, "both settled")
+        .await;
+    assert_eq!(
+        (
+            snapshot.stats.wins,
+            snapshot.stats.losses,
+            snapshot.open_count
+        ),
+        (1, 1, 0)
+    );
+    assert_eq!(snapshot.state, SessionStateView::Armed);
+}
+
+#[tokio::test]
+async fn two_open_copies_survive_a_follower_drop() {
+    let mut h = start(just_follow("1", 2)).await;
+    let a = h.open_match().await;
+    let b = h.open_match().await;
+
+    h.mock.go_offline().await;
+    h.mock
+        .settle(a.follower_contract_id.unwrap().parse().unwrap(), 0.9);
+    h.mock
+        .settle(b.follower_contract_id.unwrap().parse().unwrap(), -1.0);
+    h.mock.go_online();
+
+    let mut settled = Vec::new();
+    while settled.len() < 2 {
+        let record = h
+            .match_where(
+                |m| matches!(m.status, MatchStatus::Won | MatchStatus::Lost),
+                "settlements recovered",
+            )
+            .await;
+        settled.push((record.match_id, record.status));
+    }
+    settled.sort_by_key(|(id, _)| *id != a.match_id);
+    assert_eq!(
+        settled,
+        [
+            (a.match_id.clone(), MatchStatus::Won),
+            (b.match_id.clone(), MatchStatus::Lost)
+        ]
+    );
+    assert_eq!(h.mock.received_of("buy"), 2);
+}
+
+#[tokio::test]
+async fn two_unknown_buys_reconcile_to_different_contracts() {
+    let mut h = start(just_follow("1", 2)).await;
+    *h.mock.buy_mode.lock().unwrap() = BuyMode::DropBeforeReply;
+    h.mock.hide_positions.store(true, Ordering::SeqCst);
+
+    let mut unknown = Vec::new();
+    for _ in 0..2 {
+        h.master_wins().await;
+        h.snapshot_where(|s| s.log == "1", "master win").await;
+        eventually(
+            || h.mock.open_sockets.load(Ordering::SeqCst) >= 2,
+            "follower back",
+        )
+        .await;
+        h.mock.master_buys(digit_contract(), 2.0, true);
+        let record = h
+            .match_where(
+                |m| m.status == MatchStatus::BuyUnknown,
+                "buy outcome unknown",
+            )
+            .await;
+        unknown.push(record.match_id);
+    }
+    // Same symbol, type and stake: only the claimed set tells the two contracts apart.
+    *h.mock.buy_mode.lock().unwrap() = BuyMode::Normal;
+    h.mock.hide_positions.store(false, Ordering::SeqCst);
+
+    let mut found = std::collections::HashMap::new();
+    while found.len() < 2 {
+        let record = h
+            .match_where(|m| m.status == MatchStatus::Open, "found by reconciling")
+            .await;
+        found.insert(record.match_id, record.follower_contract_id.unwrap());
+    }
+    let mut contracts: Vec<String> = found.values().cloned().collect();
+    contracts.sort();
+    contracts.dedup();
+    assert_eq!(contracts.len(), 2, "each match has its own contract");
+    assert!(unknown.iter().all(|id| found.contains_key(id)));
+    assert_eq!(h.mock.received_of("buy"), 2, "never re-sent");
+}
+
+#[tokio::test]
+async fn pause_skips_copies_and_resume_clears_the_log() {
+    let mut h = start(settings("1")).await;
+    h.engine.pause();
+    h.snapshot_where(|s| s.state == SessionStateView::Paused, "paused")
+        .await;
+
+    h.master_wins().await;
+    h.snapshot_where(|s| s.log == "1", "logged while paused")
+        .await;
+    h.mock.master_buys(digit_contract(), 2.0, true);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(h.mock.received_of("proposal"), 0, "no copy while paused");
+
+    h.engine.resume();
+    let snapshot = h
+        .snapshot_where(|s| s.state == SessionStateView::Armed, "resumed")
+        .await;
+    assert_eq!(snapshot.log, "");
+    assert!(snapshot.running);
 }
