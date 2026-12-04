@@ -841,7 +841,7 @@ impl Engine {
             .map(|(match_id, _)| match_id.clone());
         match oldest_unknown {
             Some(match_id) => {
-                self.accept(&match_id, contract_id, &Value::Null);
+                self.accept(&match_id, contract_id, &Value::Null, false);
             }
             None => self.on_late_confirmation(contract_id, symbol),
         }
@@ -877,7 +877,7 @@ impl Engine {
                         "first buy response: detail fields"
                     );
                 }
-                self.accept(&match_id, contract_id, &details);
+                self.accept(&match_id, contract_id, &details, true);
             }
             BuyResult::Failed(error) => self.fail(&match_id, error.to_string()),
             BuyResult::Unknown { error, sent_at } => {
@@ -905,8 +905,16 @@ impl Engine {
     }
 
     /// Tie the contract to this match. False when the match is no longer waiting for its buy, or
-    /// the contract already belongs to another match (here or in recovery).
-    fn accept(&mut self, match_id: &str, contract_id: String, details: &Value) -> bool {
+    /// the contract already belongs to another match. A guess (stream or search) loses to any
+    /// earlier claim. Deriv's own answer to this buy only loses to another copy of this session
+    /// tracking the contract: a recovery guess must never leave a bought contract untracked.
+    fn accept(
+        &mut self,
+        match_id: &str,
+        contract_id: String,
+        details: &Value,
+        answered: bool,
+    ) -> bool {
         let run = self.run.as_mut().expect("active run");
         if !matches!(
             run.session.slots().get(match_id),
@@ -914,9 +922,17 @@ impl Engine {
         ) {
             return false;
         }
+        let tracked_here = run
+            .session
+            .slots()
+            .values()
+            .any(|slot| matches!(slot, Slot::Open { contract_id: c } if *c == contract_id));
         if !self.claims.claim(&contract_id) {
-            tracing::error!(%match_id, %contract_id, "contract already belongs to another match; not tied twice");
-            return false;
+            if !answered || tracked_here {
+                tracing::error!(%match_id, %contract_id, "contract already belongs to another match; not tied twice");
+                return false;
+            }
+            tracing::error!(%match_id, %contract_id, "Deriv answered this buy with a contract recovery had tied to an earlier match; tracking it here");
         }
         run.session.on_buy_accepted(match_id, contract_id.clone());
         tracing::info!(%match_id, %contract_id, "follower contract open");
@@ -1110,7 +1126,7 @@ impl Engine {
             Ok(Some(_)) if twin_waiting => self.later(Input::Reconcile(match_id), delays[0]),
             // Claimed by recovery between the check above and now: search again too.
             Ok(Some(contract_id)) => {
-                if !self.accept(&match_id, contract_id, &Value::Null) {
+                if !self.accept(&match_id, contract_id, &Value::Null, false) {
                     let run = self.run.as_mut().expect("active run");
                     run.reconcile_queue.push_back(match_id);
                 }

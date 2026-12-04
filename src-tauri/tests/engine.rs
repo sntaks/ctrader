@@ -1045,3 +1045,31 @@ async fn a_search_skips_a_contract_recovery_already_tied() {
     );
     assert_eq!(h.mock.received_of("buy"), 1, "never re-sent");
 }
+
+#[tokio::test]
+async fn derivs_buy_answer_wins_over_a_recovery_claim() {
+    let claims = Claims::default();
+    let (mut h, started) = launch_on(
+        mock_deriv::start().await,
+        settings("1"),
+        false,
+        engine_config(&[50, 100, 150]),
+        claims.clone(),
+    )
+    .await;
+    started.expect("session starts");
+    *h.mock.buy_mode.lock().unwrap() = BuyMode::Hold;
+
+    h.trigger_match().await;
+    eventually(|| h.mock.buys.load(Ordering::SeqCst) == 1, "bought").await;
+    // Recovery guesses this contract belongs to an old match before the answer lands.
+    let bought = h.mock.follower_contracts()[0];
+    assert!(claims.claim(&bought.to_string()));
+    h.mock.release_buys.store(true, Ordering::SeqCst);
+
+    let open = h
+        .match_where(|m| m.status == MatchStatus::Open, "tracked from Deriv's answer")
+        .await;
+    assert_eq!(open.follower_contract_id, Some(bought.to_string()));
+    assert_eq!(h.mock.received_of("buy"), 1, "never re-sent");
+}
