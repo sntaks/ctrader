@@ -172,7 +172,7 @@ impl SessionSettings {
         if self.follow_mode == FollowMode::JustFollow {
             // A stake that depends on the last result needs that result before the next trade.
             check(
-                s.multiplier <= 1.0 && s.max_compound == 0,
+                !s.depends_on_results(),
                 "followMode",
                 "Martingale and compound need Wait Finish (one open trade).".into(),
             );
@@ -1247,22 +1247,22 @@ mod tests {
     }
 
     #[test]
-    fn martingale_with_just_follow_is_rejected() {
-        let martingale = SessionSettings {
-            stake: StakeSettings {
+    fn just_follow_is_rejected_only_when_the_stake_follows_results() {
+        let stake = |change: fn(&mut StakeSettings)| {
+            let mut stake = StakeSettings {
                 multiplier: 2.0,
                 ..Default::default()
-            },
-            ..just_follow("1", 2)
+            };
+            change(&mut stake);
+            SessionSettings {
+                stake,
+                ..just_follow("1", 2)
+            }
         };
-        let compound = SessionSettings {
-            stake: StakeSettings {
-                max_compound: 2,
-                ..Default::default()
-            },
-            ..just_follow("1", 2)
-        };
-        for bad in [martingale, compound] {
+        for bad in [
+            stake(|s| s.max_martingale = 2),
+            stake(|s| s.max_compound = 2),
+        ] {
             let errors = bad.validate().unwrap_err();
             assert_eq!(errors.len(), 1);
             assert_eq!(errors[0].field, "followMode");
@@ -1271,10 +1271,40 @@ mod tests {
                 "Martingale and compound need Wait Finish (one open trade)."
             );
         }
+        for (fine, why) in [
+            (stake(|_| {}), "multiplier alone keeps the stake fixed"),
+            (
+                stake(|s| {
+                    s.multiplier = 1.0;
+                    s.max_compound = 2;
+                    s.max_martingale = 2;
+                }),
+                "multiplier 1 keeps the stake fixed",
+            ),
+            (
+                stake(|s| {
+                    s.safe_mode = true;
+                    s.max_compound = 2;
+                    s.max_martingale = 2;
+                }),
+                "safe mode keeps the stake fixed",
+            ),
+            (
+                stake(|s| {
+                    s.follow_master_stake = true;
+                    s.max_compound = 2;
+                    s.max_martingale = 2;
+                }),
+                "the master's stake ignores results",
+            ),
+        ] {
+            assert!(fine.validate().is_ok(), "{why}");
+        }
         assert!(
             SessionSettings {
                 stake: StakeSettings {
                     multiplier: 2.0,
+                    max_martingale: 2,
                     ..Default::default()
                 },
                 ..settings("1")

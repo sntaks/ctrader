@@ -26,8 +26,14 @@
     ["stopLoss", "Stop loss", "0.01"],
   ] as const;
 
-  /** Martingale or compound need one open trade at a time. */
-  const needsWaitFinish = $derived(!!s && ((s.stake.multiplier ?? 0) > 1 || s.stake.maxCompound > 0));
+  /** The stake follows results (martingale or compound): one open trade at a time. Same condition as `StakeSettings::depends_on_results`. */
+  const needsWaitFinish = $derived(
+    !!s &&
+      !s.stake.followMasterStake &&
+      !s.stake.safeMode &&
+      (s.stake.multiplier ?? 0) > 1 &&
+      (s.stake.maxMartingale > 0 || s.stake.maxCompound > 0),
+  );
   $effect(() => {
     if (s && needsWaitFinish && s.followMode !== "waitFinish") s.followMode = "waitFinish";
   });
