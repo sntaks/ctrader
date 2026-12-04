@@ -3,6 +3,7 @@ name: build
 on:
   push:
     branches: [main]
+    tags: ['v*']
   pull_request:
   workflow_dispatch:
 
@@ -12,6 +13,8 @@ concurrency:
 
 jobs:
   build:
+    permissions:
+      contents: write
     strategy:
       fail-fast: false
       matrix:
@@ -53,11 +56,51 @@ jobs:
       - name: Frontend type check
         run: npm run check
 
+      - name: Deriv app ID is set
+        shell: bash
+        env:
+          DERIV_APP_ID: ${{ secrets.DERIV_APP_ID }}
+        run: |
+          if [ -z "${DERIV_APP_ID// }" ]; then
+            echo "::error::The DERIV_APP_ID secret is missing or empty; refusing to build installers without it."
+            exit 1
+          fi
+
+      - name: Tag matches the app version
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          for v in "$(node -p "require('./package.json').version")" \
+                   "$(node -p "require('./src-tauri/tauri.conf.json').version")" \
+                   "$(sed -n 's/^version = \"\(.*\)\"/\1/p' src-tauri/Cargo.toml | head -1)"; do
+            if [ "$v" != "$tag" ]; then
+              echo "::error::Tag $GITHUB_REF_NAME does not match version $v in package.json, tauri.conf.json and Cargo.toml."
+              exit 1
+            fi
+          done
+
       - uses: tauri-apps/tauri-action@v0
         env:
           DERIV_APP_ID: ${{ secrets.DERIV_APP_ID }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           args: --bundles ${{ matrix.bundles }}
+          tagName: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || '' }}
+          releaseName: 'Shadowtrade ${{ github.ref_name }}'
+          releaseDraft: true
+          prerelease: true
+          releaseBody: |
+            Shadowtrade ${{ github.ref_name }} — test build. Try it with Deriv demo accounts first.
+
+            **Which file to download**
+            - Windows: `Shadowtrade_*_x64_en-US.msi` (installer) or `Shadowtrade_*_x64-setup.exe`
+            - Linux (Ubuntu/Debian): `Shadowtrade_*_amd64.deb`, install with `sudo apt install ./Shadowtrade_*_amd64.deb`
+            - Linux (any distro): `Shadowtrade_*_amd64.AppImage`, then `chmod +x` it and run it
+
+            **Windows warning:** this build is not code-signed yet, so Windows SmartScreen shows "Windows protected your PC". Click **More info → Run anyway**.
+
+            If you installed the old "Deriv Copy Trader" with the `.exe` installer, uninstall it first. MSI installs upgrade in place.
 
       - uses: actions/upload-artifact@v4
         with:

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import logo from "../../src-tauri/icons/source.svg";
   import { connections } from "../lib/connections.svelte";
   import { engine, tradeInFlight } from "../lib/engine.svelte";
   import { form, toggleSession } from "../lib/settings.svelte";
@@ -39,13 +40,7 @@
 
 <header class="flex items-center gap-3 border-b border-line bg-raised px-4 py-2.5">
   <h1 class="mr-auto flex items-center gap-2.5 text-[15px] font-semibold tracking-[-0.01em]">
-    <svg class="size-6" viewBox="64 64 896 896" aria-hidden="true">
-      <rect x="64" y="64" width="896" height="896" rx="208" fill="#1b1c1f" />
-      <g fill="none" stroke-linecap="round" stroke-linejoin="round" stroke-width="84">
-        <polyline points="264,704 448,520 576,648 808,416" stroke="#5876ee" />
-        <polyline points="216,616 400,432 528,560 760,328" stroke="#f5f4ef" />
-      </g>
-    </svg>
+    <img class="-m-0.5 size-7" src={logo} alt="" />
     Shadowtrade
   </h1>
   <ConnectionChip connection={connections.master} />
