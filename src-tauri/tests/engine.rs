@@ -8,10 +8,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use deriv_copy_trader_lib::deriv::limiter::RateLimiter;
 use deriv_copy_trader_lib::deriv::{ClientConfig, ClientHandle, DerivConfig, RestClient};
-use deriv_copy_trader_lib::engine::claims::Claims;
+use deriv_copy_trader_lib::engine::claims::{Claims, RecoveryClaim};
 use deriv_copy_trader_lib::engine::outcomes::Outcome;
 use deriv_copy_trader_lib::engine::runner::{
-    EngineConfig, EngineHandle, EngineSink, EngineSnapshot, MatchRecord, MatchStatus, SessionStart,
+    BoughtContract, EngineConfig, EngineHandle, EngineSink, EngineSnapshot, MatchRecord,
+    MatchStatus, SessionStart,
     SessionStateView, StartError,
 };
 use deriv_copy_trader_lib::engine::session::{FollowMode, Limits, SessionSettings, StopReason};
@@ -1179,4 +1180,86 @@ async fn recovery_defers_while_a_matching_live_buy_is_unresolved() {
         (MatchStatus::BuySent, None)
     );
     assert_eq!(h.mock.received_of("buy"), 1, "never re-sent");
+}
+
+/// What recovery would find for a row bought like the live copy: true once no live buy defers it.
+/// Takes and gives back its claim, so it can be asked again.
+fn recovery_is_free(claims: &Claims, since: u64) -> bool {
+    let wanted = BoughtContract {
+        symbol: "R_50".into(),
+        contract_type: "DIGITEVEN".into(),
+        stake: 1.0,
+    };
+    match claims.claim_for_recovery("probe", &wanted, since) {
+        RecoveryClaim::Claimed => {
+            claims.release("probe");
+            true
+        }
+        RecoveryClaim::Deferred => false,
+        RecoveryClaim::Taken => panic!("nothing else holds the probe contract"),
+    }
+}
+
+fn unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+#[tokio::test]
+async fn a_failed_live_buy_stops_deferring_recovery() {
+    let claims = Claims::default();
+    let (mut h, started) = launch_configured(
+        settings("1"),
+        false,
+        engine_config(&[300, 400, 500]),
+        claims.clone(),
+    )
+    .await;
+    started.expect("session starts");
+    let since = unix_secs() - 10;
+    *h.mock.buy_mode.lock().unwrap() = BuyMode::Reject("InsufficientBalance");
+
+    h.trigger_match().await;
+    h.match_where(|m| m.status == MatchStatus::BuyFailed, "buy failed")
+        .await;
+
+    eventually(
+        || recovery_is_free(&claims, since),
+        "recovery no longer deferred after the buy failed",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_halted_run_stops_deferring_recovery() {
+    let claims = Claims::default();
+    let (mut h, started) = launch_configured(
+        settings("1"),
+        false,
+        engine_config(&[300, 400, 500]),
+        claims.clone(),
+    )
+    .await;
+    started.expect("session starts");
+    let since = unix_secs() - 10;
+    *h.mock.buy_mode.lock().unwrap() = BuyMode::Hold;
+
+    h.trigger_match().await;
+    eventually(|| h.mock.received_of("buy") == 1, "live buy sent").await;
+    assert!(
+        !recovery_is_free(&claims, since),
+        "the unanswered live buy defers recovery"
+    );
+
+    // Both connections are refused for good: the run halts with the buy still unanswered.
+    h.mock.reject_token.store(true, Ordering::SeqCst);
+    h.mock.drop_sockets();
+
+    eventually(
+        || recovery_is_free(&claims, since),
+        "recovery no longer deferred after the run halted",
+    )
+    .await;
 }

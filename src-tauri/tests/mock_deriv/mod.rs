@@ -57,6 +57,8 @@ pub struct Mock {
     pub buys: AtomicUsize,
     pub received: Mutex<Vec<Value>>,
     pub rate_limited: AtomicBool,
+    /// While set, every REST call answers as if the token were invalid (a fatal, not retried).
+    pub reject_token: AtomicBool,
     pub silent_pings: AtomicBool,
     pub buy_mode: Mutex<BuyMode>,
     /// `proposal_open_contract` lookups (not subscriptions) for these contracts answer after this many ms.
@@ -266,6 +268,7 @@ pub async fn start() -> Arc<Mock> {
         buys: AtomicUsize::new(0),
         received: Mutex::new(Vec::new()),
         rate_limited: AtomicBool::new(false),
+        reject_token: AtomicBool::new(false),
         silent_pings: AtomicBool::new(false),
         buy_mode: Mutex::new(BuyMode::Normal),
         proposal_error: Mutex::new(None),
@@ -305,6 +308,14 @@ fn check_auth(mock: &Mock, headers: &HeaderMap) -> Option<Response> {
             )
                 .into_response(),
         );
+    }
+
+    if mock.reject_token.load(Ordering::SeqCst) {
+        return Some(error(
+            StatusCode::UNAUTHORIZED,
+            "Unauthorized",
+            "Invalid token",
+        ));
     }
 
     if headers.get("deriv-app-id").and_then(|v| v.to_str().ok()) != Some(APP_ID) {

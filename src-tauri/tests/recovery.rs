@@ -305,6 +305,15 @@ async fn never_ties_a_contract_the_engine_claimed_during_the_search() {
     assert_eq!(mock.received_of("buy") + mock.received_of("proposal"), 0);
 }
 
+/// Removes the temp database even when the test panics.
+struct TempDb(std::path::PathBuf);
+
+impl Drop for TempDb {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 #[tokio::test]
 async fn recovery_releases_a_claim_when_its_save_fails() {
     let mock = mock_deriv::start().await;
@@ -316,6 +325,7 @@ async fn recovery_releases_a_claim_when_its_save_fails() {
             .unwrap()
             .as_nanos()
     ));
+    let _cleanup = TempDb(path.clone());
     let history = History::open(&path).unwrap();
     let session = history
         .start_session(
@@ -346,7 +356,7 @@ async fn recovery_releases_a_claim_when_its_save_fails() {
         .run(&client)
         .await;
 
-    assert!(result.is_err());
+    let error = result.expect_err("the save fails");
+    assert!(error.contains("disk full"), "unexpected error: {error}");
     assert!(!claims.contains(&held.to_string()), "claim released");
-    let _ = std::fs::remove_file(&path);
 }

@@ -95,4 +95,91 @@ mod tests {
         assert!(!recovery.claim("7"));
         assert!(recovery.contains("7"));
     }
+
+    fn wanted() -> BoughtContract {
+        BoughtContract {
+            symbol: "R_50".into(),
+            contract_type: "DIGITEVEN".into(),
+            stake: 1.0,
+        }
+    }
+
+    const SINCE: u64 = 1_000;
+
+    #[test]
+    fn a_matching_pending_live_buy_defers_recovery() {
+        let claims = Claims::default();
+        claims.buy_pending("live", wanted(), SINCE + 5);
+        assert_eq!(
+            claims.claim_for_recovery("7", &wanted(), SINCE),
+            RecoveryClaim::Deferred
+        );
+        assert!(!claims.contains("7"), "a deferred contract is not claimed");
+    }
+
+    #[test]
+    fn a_live_buy_sent_exactly_at_the_window_edge_still_defers() {
+        let claims = Claims::default();
+        claims.buy_pending("live", wanted(), SINCE + BUY_WINDOW_SECS);
+        assert_eq!(
+            claims.claim_for_recovery("7", &wanted(), SINCE),
+            RecoveryClaim::Deferred
+        );
+    }
+
+    #[test]
+    fn a_different_buy_or_one_sent_after_the_window_does_not_defer() {
+        let claims = Claims::default();
+        claims.buy_pending(
+            "other",
+            BoughtContract {
+                stake: 2.0,
+                ..wanted()
+            },
+            SINCE,
+        );
+        claims.buy_pending("late", wanted(), SINCE + BUY_WINDOW_SECS + 1);
+        assert_eq!(
+            claims.claim_for_recovery("7", &wanted(), SINCE),
+            RecoveryClaim::Claimed
+        );
+    }
+
+    #[test]
+    fn a_contract_already_claimed_is_taken() {
+        let claims = Claims::default();
+        assert!(claims.claim("7"));
+        assert_eq!(
+            claims.claim_for_recovery("7", &wanted(), SINCE),
+            RecoveryClaim::Taken
+        );
+    }
+
+    #[test]
+    fn recovery_claims_once_the_live_buy_resolves() {
+        let claims = Claims::default();
+        claims.buy_pending("live", wanted(), SINCE);
+        assert_eq!(
+            claims.claim_for_recovery("7", &wanted(), SINCE),
+            RecoveryClaim::Deferred
+        );
+        claims.buy_resolved("live");
+        assert_eq!(
+            claims.claim_for_recovery("7", &wanted(), SINCE),
+            RecoveryClaim::Claimed
+        );
+        assert!(claims.contains("7"));
+    }
+
+    #[test]
+    fn release_frees_a_claim() {
+        let claims = Claims::default();
+        assert_eq!(
+            claims.claim_for_recovery("7", &wanted(), SINCE),
+            RecoveryClaim::Claimed
+        );
+        claims.release("7");
+        assert!(!claims.contains("7"));
+        assert!(claims.claim("7"));
+    }
 }
