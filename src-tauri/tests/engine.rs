@@ -977,3 +977,24 @@ async fn a_buy_sent_long_after_its_match_is_still_reconciled() {
     assert_eq!(record.status, MatchStatus::Open);
     assert_eq!(h.mock.received_of("buy"), 1, "never re-sent");
 }
+
+#[tokio::test]
+async fn a_repeated_master_buy_is_copied_once() {
+    let mut h = start(SessionSettings {
+        pattern_enabled: false,
+        ..just_follow("1", 3)
+    })
+    .await;
+
+    let original = h.mock.master_buys(digit_contract(), 2.0, true);
+    h.mock.announce_master_buy(original);
+    let sentinel = h.mock.master_buys(digit_contract(), 2.0, true);
+
+    h.match_where(
+        |m| m.master_contract_id == sentinel.to_string() && m.status == MatchStatus::Open,
+        "the next master buy copied",
+    )
+    .await;
+    assert_eq!(h.mock.received_of("proposal"), 2, "one copy per master trade");
+    assert_eq!(h.mock.received_of("buy"), 2);
+}

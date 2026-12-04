@@ -337,6 +337,8 @@ struct Run {
     reconcile_in_flight: Option<String>,
     /// Every follower contract tied to a match this session.
     claimed: HashSet<String>,
+    /// Master contracts already copied: a repeated buy message never places a second copy.
+    copied_masters: HashSet<String>,
     /// The last match whose buy failed, and when: a confirmation arriving after that is flagged.
     last_failed: Option<(MatchRecord, u64)>,
     shapes_logged: [bool; 3],
@@ -458,6 +460,7 @@ impl Engine {
             reconcile_queue: VecDeque::new(),
             reconcile_in_flight: None,
             claimed: HashSet::new(),
+            copied_masters: HashSet::new(),
             last_failed: None,
             shapes_logged: [false; 3],
         });
@@ -625,9 +628,16 @@ impl Engine {
             }
         };
 
+        if run.copied_masters.contains(&contract.contract_id) {
+            tracing::info!(master_contract_id = %contract.contract_id, "master buy seen again; already copied");
+            return;
+        }
         let match_id = format!("{:016x}", rand::random::<u64>());
         let order = match run.session.on_master_contract(contract, match_id) {
-            CopyDecision::Place(order) => *order,
+            CopyDecision::Place(order) => {
+                run.copied_masters.insert(order.contract.contract_id.clone());
+                *order
+            }
             CopyDecision::Skip(reason) => {
                 tracing::info!(?reason, "pattern matched but the copy was skipped");
                 self.notice = skip_notice(&reason, run.open.len());
@@ -917,7 +927,14 @@ impl Engine {
             return;
         }
         tracing::warn!(%match_id, %reason, "follower buy failed");
-        self.notice = Some(format!("Follower buy failed: {reason}"));
+        self.notice = Some(match run.session.stopping() {
+            Some(stop) => format!(
+                "Follower buy failed: {}. {}",
+                reason.trim_end_matches('.'),
+                finishing_notice(stop, run.session.slots().len())
+            ),
+            None => format!("Follower buy failed: {reason}"),
+        });
         self.update(match_id, |record| {
             record.status = MatchStatus::BuyFailed;
             record.message = Some(reason);
@@ -1059,7 +1076,9 @@ impl Engine {
     fn on_reconciled(&mut self, match_id: String, result: Result<Option<String>, DerivError>) {
         let delays = self.config.reconcile_delays.clone();
         let run = self.run.as_mut().expect("active run");
-        run.reconcile_in_flight = None;
+        if run.reconcile_in_flight.as_ref() == Some(&match_id) {
+            run.reconcile_in_flight = None;
+        }
         if run.session.slots().get(&match_id) != Some(&Slot::BuyUnknown) {
             self.reconcile();
             return;
