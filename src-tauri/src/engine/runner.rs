@@ -30,12 +30,26 @@ const RECONCILE_SLACK_SECS: u64 = 10;
 /// timeout, with room to spare). Anything later is another trade on the account.
 const BUY_WINDOW_SECS: u64 = 120;
 
-#[derive(Debug, Clone)]
+/// Unix seconds now.
+pub type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
+
+#[derive(Clone)]
 pub struct EngineConfig {
     /// Waits before each search for the contract of an unconfirmed buy. The buy is declared failed
     /// only after every search finds nothing; until then its slot stays taken.
     pub reconcile_delays: Vec<Duration>,
     pub retry_delay: Duration,
+    /// Stamps when a buy was sent, which bounds the search for its contract.
+    pub clock: Clock,
+}
+
+impl std::fmt::Debug for EngineConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EngineConfig")
+            .field("reconcile_delays", &self.reconcile_delays)
+            .field("retry_delay", &self.retry_delay)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for EngineConfig {
@@ -47,6 +61,7 @@ impl Default for EngineConfig {
                 Duration::from_secs(30),
             ],
             retry_delay: Duration::from_secs(5),
+            clock: Arc::new(now_secs),
         }
     }
 }
@@ -166,7 +181,11 @@ enum BuyResult {
         details: Value,
     },
     /// Deriv may have opened the contract: reconcile, never re-send.
-    Unknown(DerivError),
+    Unknown {
+        error: DerivError,
+        /// Unix seconds, taken when the `buy` went out (after any wait on the rate limiter).
+        sent_at: u64,
+    },
     Failed(DerivError),
 }
 
@@ -290,7 +309,7 @@ struct OpenCopy {
     record: MatchRecord,
     /// Kept for reconciling an unknown buy.
     order: MatchOrder,
-    /// Unix seconds.
+    /// Unix seconds: when the match was made, then when its `buy` went out.
     sent_at: u64,
     /// A contract subscription was sent since the follower last connected.
     subscribed: bool,
@@ -658,7 +677,7 @@ impl Engine {
             OpenCopy {
                 record,
                 order: order.clone(),
-                sent_at: now_secs(),
+                sent_at: (self.config.clock)(),
                 subscribed: false,
                 reconcile_misses: 0,
                 reconcile_errors: 0,
@@ -820,10 +839,11 @@ impl Engine {
         let currency = run.currency.clone();
         let limiter = self.limiter.clone();
         let inputs = self.inputs.clone();
+        let clock = self.config.clock.clone();
 
         tokio::spawn(async move {
             let match_id = order.match_id.clone();
-            let result = buy(&follower, &limiter, &order, &currency).await;
+            let result = buy(&follower, &limiter, &clock, &order, &currency).await;
             let _ = inputs.send(Input::BuyDone { match_id, result });
         });
     }
@@ -846,10 +866,13 @@ impl Engine {
                 self.accept(&match_id, contract_id, &details);
             }
             BuyResult::Failed(error) => self.fail(&match_id, error.to_string()),
-            BuyResult::Unknown(error) => {
+            BuyResult::Unknown { error, sent_at } => {
                 let run = self.run.as_mut().expect("active run");
                 if !run.session.on_buy_unknown(&match_id) {
                     return;
+                }
+                if let Some(copy) = run.open.get_mut(&match_id) {
+                    copy.sent_at = sent_at;
                 }
                 tracing::warn!(%match_id, %error, "buy outcome unknown; reconciling");
                 let connected = run.follower_connected;
@@ -1242,6 +1265,7 @@ impl Engine {
 async fn buy(
     follower: &ClientHandle,
     limiter: &RateLimiter,
+    clock: &Clock,
     order: &MatchOrder,
     currency: &str,
 ) -> BuyResult {
@@ -1261,6 +1285,8 @@ async fn buy(
     };
 
     limiter.acquire().await;
+    let sent_at = clock();
+    let unknown = |error| BuyResult::Unknown { error, sent_at };
     match follower
         .request(json!({"buy": proposal_id, "price": order.stake}))
         .await
@@ -1270,12 +1296,12 @@ async fn buy(
                 contract_id,
                 details: response["buy"].clone(),
             },
-            None => BuyResult::Unknown(DerivError::Api {
+            None => unknown(DerivError::Api {
                 code: "UnexpectedResponse".into(),
                 message: "Deriv confirmed the buy without a contract ID.".into(),
             }),
         },
-        Err(error @ (DerivError::Disconnected | DerivError::Timeout)) => BuyResult::Unknown(error),
+        Err(error @ (DerivError::Disconnected | DerivError::Timeout)) => unknown(error),
         Err(error) => BuyResult::Failed(error),
     }
 }

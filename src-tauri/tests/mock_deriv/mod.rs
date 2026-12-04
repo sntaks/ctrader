@@ -69,6 +69,8 @@ pub struct Mock {
     pub release_buys: AtomicBool,
     /// While set, `portfolio` replies wait (the request still counts as received).
     pub hold_searches: AtomicBool,
+    /// While set, `proposal` replies wait (the request still counts as received).
+    pub hold_proposals: AtomicBool,
     issued: Mutex<HashMap<String, String>>,
     contracts: Mutex<HashMap<u64, Contract>>,
     next_contract: AtomicU64,
@@ -127,6 +129,11 @@ impl Mock {
             self.announce_buy(MASTER, contract_id);
         }
         contract_id
+    }
+
+    /// Stream a master buy again, as a repeated stream message would.
+    pub fn announce_master_buy(&self, contract_id: u64) {
+        self.announce_buy(MASTER, contract_id);
     }
 
     /// Close a contract at `profit`. Streams the sale and the final contract to whoever listens.
@@ -264,6 +271,7 @@ pub async fn start() -> Arc<Mock> {
         proposal_error: Mutex::new(None),
         release_buys: AtomicBool::new(false),
         hold_searches: AtomicBool::new(false),
+        hold_proposals: AtomicBool::new(false),
         slow_lookups: Mutex::new(HashMap::new()),
         hide_positions: AtomicBool::new(false),
         issued: Mutex::new(HashMap::new()),
@@ -453,7 +461,19 @@ async fn session(mock: Arc<Mock>, mut socket: WebSocket, account: String) {
                         None => {
                             let proposal_id = format!("prop-{}", proposals.len() + 1);
                             proposals.insert(proposal_id.clone(), request.clone());
-                            vec![json!({"msg_type": "proposal", "proposal": {"id": proposal_id, "ask_price": request["amount"]}, "req_id": id})]
+                            let reply = json!({"msg_type": "proposal", "proposal": {"id": proposal_id, "ask_price": request["amount"]}, "req_id": id});
+                            if mock.hold_proposals.load(Ordering::SeqCst) {
+                                let (mock, delayed_tx) = (mock.clone(), delayed_tx.clone());
+                                tokio::spawn(async move {
+                                    while mock.hold_proposals.load(Ordering::SeqCst) {
+                                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                                    }
+                                    let _ = delayed_tx.send(reply);
+                                });
+                                vec![]
+                            } else {
+                                vec![reply]
+                            }
                         }
                     }
                 } else if let Some(proposal_id) = request.get("buy").and_then(Value::as_str) {

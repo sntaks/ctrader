@@ -3,8 +3,8 @@
 mod mock_deriv;
 
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use deriv_copy_trader_lib::deriv::limiter::RateLimiter;
 use deriv_copy_trader_lib::deriv::{ClientConfig, ClientHandle, DerivConfig, RestClient};
@@ -101,10 +101,29 @@ async fn start_with(settings: SessionSettings, reconcile_ms: &[u64]) -> Harness 
     harness
 }
 
+fn engine_config(reconcile_ms: &[u64]) -> EngineConfig {
+    EngineConfig {
+        reconcile_delays: reconcile_ms
+            .iter()
+            .map(|&ms| Duration::from_millis(ms))
+            .collect(),
+        retry_delay: Duration::from_millis(200),
+        ..Default::default()
+    }
+}
+
 async fn launch_with(
     settings: SessionSettings,
     refuse_start: bool,
     reconcile_ms: &[u64],
+) -> (Harness, Result<(), StartError>) {
+    launch_configured(settings, refuse_start, engine_config(reconcile_ms)).await
+}
+
+async fn launch_configured(
+    settings: SessionSettings,
+    refuse_start: bool,
+    engine_config: EngineConfig,
 ) -> (Harness, Result<(), StartError>) {
     let mock = mock_deriv::start().await;
     let rest = RestClient::new(DerivConfig {
@@ -115,13 +134,7 @@ async fn launch_with(
     let engine = EngineHandle::spawn(
         Box::new(ChannelSink(sink, refuse_start)),
         Arc::new(RateLimiter::new(80)),
-        EngineConfig {
-            reconcile_delays: reconcile_ms
-                .iter()
-                .map(|&ms| Duration::from_millis(ms))
-                .collect(),
-            retry_delay: Duration::from_millis(200),
-        },
+        engine_config,
     );
 
     let mut clients = Vec::new();
@@ -927,4 +940,40 @@ async fn a_master_result_from_the_pause_stays_out_of_the_log_after_resume() {
     h.mock.master_buys(digit_contract(), 2.0, true);
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(h.mock.received_of("buy"), 0);
+}
+
+#[tokio::test]
+async fn a_buy_sent_long_after_its_match_is_still_reconciled() {
+    // The match is stamped 300 s in the past, as if the buy then waited that long on the rate
+    // limiter: only the moment the buy itself goes out bounds the search for its contract.
+    let offset = Arc::new(AtomicI64::new(-300));
+    let clock_offset = offset.clone();
+    let config = EngineConfig {
+        clock: Arc::new(move || {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs() as i64;
+            (now + clock_offset.load(Ordering::SeqCst)) as u64
+        }),
+        ..engine_config(&[50, 100, 150])
+    };
+    let (mut h, started) = launch_configured(settings("1"), false, config).await;
+    started.expect("session starts");
+    *h.mock.buy_mode.lock().unwrap() = BuyMode::DropBeforeReply;
+    h.mock.hold_proposals.store(true, Ordering::SeqCst);
+
+    h.trigger_match().await;
+    eventually(|| h.mock.received_of("proposal") == 1, "proposal sent").await;
+    offset.store(0, Ordering::SeqCst);
+    h.mock.hold_proposals.store(false, Ordering::SeqCst);
+
+    let record = h
+        .match_where(
+            |m| matches!(m.status, MatchStatus::Open | MatchStatus::BuyFailed),
+            "resolved",
+        )
+        .await;
+    assert_eq!(record.status, MatchStatus::Open);
+    assert_eq!(h.mock.received_of("buy"), 1, "never re-sent");
 }
