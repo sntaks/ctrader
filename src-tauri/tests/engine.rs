@@ -91,6 +91,21 @@ async fn launch(
     settings: SessionSettings,
     refuse_start: bool,
 ) -> (Harness, Result<(), StartError>) {
+    launch_with(settings, refuse_start, &[100, 300, 600]).await
+}
+
+/// Start with this reconcile schedule (ms), to drive the searches explicitly.
+async fn start_with(settings: SessionSettings, reconcile_ms: &[u64]) -> Harness {
+    let (harness, started) = launch_with(settings, false, reconcile_ms).await;
+    started.expect("session starts");
+    harness
+}
+
+async fn launch_with(
+    settings: SessionSettings,
+    refuse_start: bool,
+    reconcile_ms: &[u64],
+) -> (Harness, Result<(), StartError>) {
     let mock = mock_deriv::start().await;
     let rest = RestClient::new(DerivConfig {
         rest_base: mock.base(),
@@ -101,11 +116,10 @@ async fn launch(
         Box::new(ChannelSink(sink, refuse_start)),
         Arc::new(RateLimiter::new(80)),
         EngineConfig {
-            reconcile_delays: vec![
-                Duration::from_millis(100),
-                Duration::from_millis(300),
-                Duration::from_millis(600),
-            ],
+            reconcile_delays: reconcile_ms
+                .iter()
+                .map(|&ms| Duration::from_millis(ms))
+                .collect(),
             retry_delay: Duration::from_millis(200),
         },
     );
@@ -701,4 +715,216 @@ async fn pause_skips_copies_and_resume_clears_the_log() {
         .await;
     assert_eq!(snapshot.log, "");
     assert!(snapshot.running);
+}
+
+impl Harness {
+    /// A master win, then a master buy that matches the pattern `1`.
+    async fn trigger_match(&mut self) {
+        self.master_wins().await;
+        self.snapshot_where(|s| s.log == "1", "master win").await;
+        self.mock.master_buys(digit_contract(), 2.0, true);
+    }
+
+    /// No match record reaches `Open` within `ms`.
+    async fn none_open_within(&mut self, ms: u64, what: &str) {
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(ms);
+        while let Ok(Some(out)) = tokio::time::timeout_at(deadline, self.out.recv()).await {
+            if let Out::Match(m) = out {
+                assert_ne!(m.status, MatchStatus::Open, "{what}: {m:?}");
+            }
+        }
+    }
+}
+
+const NEVER: u64 = 60_000;
+
+#[tokio::test]
+async fn a_search_result_claimed_meanwhile_is_searched_again_not_failed() {
+    // One search per unknown buy: before the fix, a claimed result used it up and failed the copy.
+    let mut h = start_with(just_follow("1", 2), &[100]).await;
+
+    // X: bought, its answer held back.
+    *h.mock.buy_mode.lock().unwrap() = BuyMode::Hold;
+    h.trigger_match().await;
+    eventually(|| h.mock.buys.load(Ordering::SeqCst) == 1, "X opened").await;
+    let x_contract = h.mock.follower_contracts()[0];
+
+    // Y: bought, but answered without a contract ID. Its search lists X's contract first.
+    h.mock.hold_searches.store(true, Ordering::SeqCst);
+    *h.mock.buy_mode.lock().unwrap() = BuyMode::NoContractId { open: true };
+    h.trigger_match().await;
+    let y = h
+        .match_where(|m| m.status == MatchStatus::BuyUnknown, "Y unknown")
+        .await;
+    eventually(|| h.mock.received_of("portfolio") >= 1, "Y's search sent").await;
+    let y_contract = h.mock.follower_contracts()[1];
+
+    // X's answer lands while Y's search is out, claiming X's contract.
+    h.mock.release_buys.store(true, Ordering::SeqCst);
+    let x = h
+        .match_where(|m| m.status == MatchStatus::Open, "X open")
+        .await;
+    assert_eq!(x.follower_contract_id, Some(x_contract.to_string()));
+    h.mock.hold_searches.store(false, Ordering::SeqCst);
+
+    let record = h
+        .match_where(
+            |m| m.match_id == y.match_id && m.status != MatchStatus::BuyUnknown,
+            "Y resolved",
+        )
+        .await;
+    assert_eq!(record.status, MatchStatus::Open);
+    assert_eq!(record.follower_contract_id, Some(y_contract.to_string()));
+    assert_eq!(h.mock.received_of("buy"), 2);
+}
+
+#[tokio::test]
+async fn a_search_result_waits_while_an_identical_buy_awaits_its_answer() {
+    let mut h = start_with(just_follow("1", 2), &[150, NEVER, NEVER]).await;
+
+    // B: bought, its answer held back.
+    *h.mock.buy_mode.lock().unwrap() = BuyMode::Hold;
+    h.trigger_match().await;
+    eventually(|| h.mock.buys.load(Ordering::SeqCst) == 1, "B opened").await;
+    let b_contract = h.mock.follower_contracts()[0];
+
+    // A: answered without a contract ID and opened nothing. Its searches see only B's contract.
+    *h.mock.buy_mode.lock().unwrap() = BuyMode::NoContractId { open: false };
+    h.trigger_match().await;
+    let a = h
+        .match_where(|m| m.status == MatchStatus::BuyUnknown, "A unknown")
+        .await;
+    eventually(
+        || h.mock.received_of("portfolio") >= 2,
+        "A searched twice, deferring",
+    )
+    .await;
+    h.none_open_within(100, "nothing tied while B waits").await;
+
+    h.mock.release_buys.store(true, Ordering::SeqCst);
+    let b = h
+        .match_where(|m| m.status == MatchStatus::Open, "B open")
+        .await;
+    assert_ne!(b.match_id, a.match_id);
+    assert_eq!(b.follower_contract_id, Some(b_contract.to_string()));
+    h.none_open_within(400, "A never takes B's contract").await;
+    assert_eq!(h.mock.received_of("buy"), 2);
+}
+
+#[tokio::test]
+async fn a_stream_buy_goes_to_the_oldest_unknown_copy() {
+    let mut h = start_with(just_follow("1", 2), &[50, NEVER, NEVER]).await;
+    h.mock.hide_positions.store(true, Ordering::SeqCst);
+    *h.mock.buy_mode.lock().unwrap() = BuyMode::NoContractId { open: true };
+
+    let mut unknown = Vec::new();
+    for _ in 0..2 {
+        h.trigger_match().await;
+        let record = h
+            .match_where(|m| m.status == MatchStatus::BuyUnknown, "unknown")
+            .await;
+        unknown.push(record.match_id);
+    }
+    let contracts = h.mock.follower_contracts();
+
+    // The newer contract streams first: it still goes to the older copy.
+    h.mock.announce_follower_buy(contracts[1]);
+    let first = h
+        .match_where(|m| m.status == MatchStatus::Open, "first tied")
+        .await;
+    assert_eq!(
+        (first.match_id.as_str(), first.follower_contract_id.clone()),
+        (unknown[0].as_str(), Some(contracts[1].to_string()))
+    );
+
+    h.mock.announce_follower_buy(contracts[0]);
+    let second = h
+        .match_where(|m| m.status == MatchStatus::Open, "second tied")
+        .await;
+    assert_eq!(
+        (
+            second.match_id.as_str(),
+            second.follower_contract_id.clone()
+        ),
+        (unknown[1].as_str(), Some(contracts[0].to_string()))
+    );
+    assert_eq!(h.mock.received_of("buy"), 2);
+}
+
+#[tokio::test]
+async fn a_stream_buy_is_left_to_an_identical_buy_still_awaiting_its_answer() {
+    let mut h = start_with(just_follow("1", 2), &[50, NEVER, NEVER]).await;
+    h.mock.hide_positions.store(true, Ordering::SeqCst);
+
+    // A: unknown, with its own contract.
+    *h.mock.buy_mode.lock().unwrap() = BuyMode::NoContractId { open: true };
+    h.trigger_match().await;
+    let a = h
+        .match_where(|m| m.status == MatchStatus::BuyUnknown, "A unknown")
+        .await;
+    let a_contract = h.mock.follower_contracts()[0];
+
+    // B: bought, its answer held back; its stream buy arrives first.
+    *h.mock.buy_mode.lock().unwrap() = BuyMode::Hold;
+    h.trigger_match().await;
+    eventually(|| h.mock.buys.load(Ordering::SeqCst) == 2, "B opened").await;
+    let b_contract = h.mock.follower_contracts()[1];
+    h.mock.announce_follower_buy(b_contract);
+    h.none_open_within(200, "B's contract not given to A").await;
+
+    h.mock.release_buys.store(true, Ordering::SeqCst);
+    let b = h
+        .match_where(|m| m.status == MatchStatus::Open, "B open")
+        .await;
+    assert_eq!(b.follower_contract_id, Some(b_contract.to_string()));
+
+    h.mock.announce_follower_buy(a_contract);
+    let open = h
+        .match_where(|m| m.status == MatchStatus::Open, "A open")
+        .await;
+    assert_eq!(
+        (open.match_id, open.follower_contract_id),
+        (a.match_id, Some(a_contract.to_string()))
+    );
+    assert_eq!(h.mock.received_of("buy"), 2);
+}
+
+#[tokio::test]
+async fn a_master_result_from_the_pause_stays_out_of_the_log_after_resume() {
+    let mut h = start(settings("1")).await;
+    h.engine.pause();
+    h.snapshot_where(|s| s.state == SessionStateView::Paused, "paused")
+        .await;
+
+    // Settles during the pause; its result is looked up slowly and lands after Resume.
+    let unseen = h.mock.master_buys(digit_contract(), 1.0, false);
+    h.mock.slow_lookups.lock().unwrap().insert(unseen, 400);
+    h.mock.settle(unseen, 0.95);
+    eventually(
+        || h.mock.received_of("proposal_open_contract") >= 1,
+        "lookup sent",
+    )
+    .await;
+    h.engine.resume();
+    h.snapshot_where(|s| s.state == SessionStateView::Armed, "resumed")
+        .await;
+
+    // Still recorded as a master result…
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(Out::Outcome(o)) = h.out.recv().await
+                && o.contract_id == unseen.to_string()
+            {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("the result is recorded");
+    // …but it is not in the log, so it cannot trigger a copy.
+    let snapshot = h.engine.snapshot().await.unwrap();
+    assert_eq!(snapshot.log, "");
+    h.mock.master_buys(digit_contract(), 2.0, true);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(h.mock.received_of("buy"), 0);
 }

@@ -28,6 +28,12 @@ pub enum BuyMode {
     /// Open the contract, then drop the socket before replying.
     DropBeforeReply,
     Reject(&'static str),
+    /// Open the contract, but hold the reply (and the stream buy) until `release_buys` is set.
+    Hold,
+    /// Reply without a contract ID, having opened a contract or not.
+    NoContractId {
+        open: bool,
+    },
 }
 
 #[derive(Clone)]
@@ -59,6 +65,10 @@ pub struct Mock {
     pub hide_positions: AtomicBool,
     /// When set, proposals fail with this Deriv error code.
     pub proposal_error: Mutex<Option<&'static str>>,
+    /// Lets held buy replies go.
+    pub release_buys: AtomicBool,
+    /// While set, `portfolio` replies wait (the request still counts as received).
+    pub hold_searches: AtomicBool,
     issued: Mutex<HashMap<String, String>>,
     contracts: Mutex<HashMap<u64, Contract>>,
     next_contract: AtomicU64,
@@ -188,6 +198,11 @@ impl Mock {
         contract_id
     }
 
+    /// Stream a follower buy, as Deriv does for every contract bought on the account.
+    pub fn announce_follower_buy(&self, contract_id: u64) {
+        self.announce_buy(FOLLOWER, contract_id);
+    }
+
     fn announce_buy(&self, account: &str, contract_id: u64) {
         let poc = self.contracts.lock().unwrap()[&contract_id].poc.clone();
         let price: f64 = poc["buy_price"].as_str().unwrap().parse().unwrap();
@@ -220,6 +235,10 @@ impl Mock {
     }
 }
 
+fn account_of(mock: &Mock, contract_id: u64) -> String {
+    mock.contracts.lock().unwrap()[&contract_id].account.clone()
+}
+
 fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -243,6 +262,8 @@ pub async fn start() -> Arc<Mock> {
         silent_pings: AtomicBool::new(false),
         buy_mode: Mutex::new(BuyMode::Normal),
         proposal_error: Mutex::new(None),
+        release_buys: AtomicBool::new(false),
+        hold_searches: AtomicBool::new(false),
         slow_lookups: Mutex::new(HashMap::new()),
         hide_positions: AtomicBool::new(false),
         issued: Mutex::new(HashMap::new()),
@@ -444,6 +465,8 @@ async fn session(mock: Arc<Mock>, mut socket: WebSocket, account: String) {
                     let mode = mock.buy_mode.lock().unwrap().clone();
                     if let BuyMode::Reject(code) = mode {
                         vec![json!({"msg_type": "buy", "error": {"code": code, "message": "buy refused"}, "req_id": id})]
+                    } else if mode == (BuyMode::NoContractId { open: false }) {
+                        vec![json!({"msg_type": "buy", "buy": {}, "req_id": id})]
                     } else {
                         mock.buys.fetch_add(1, Ordering::SeqCst);
                         let price = request["price"].as_f64().unwrap();
@@ -455,11 +478,38 @@ async fn session(mock: Arc<Mock>, mut socket: WebSocket, account: String) {
                         if mode == BuyMode::DropBeforeReply {
                             return;
                         }
+                        if mode == (BuyMode::NoContractId { open: true }) {
+                            let _ = socket.send(Message::Text(json!({"msg_type": "buy", "buy": {}, "req_id": id}).to_string().into())).await;
+                            continue;
+                        }
+                        if mode == BuyMode::Hold {
+                            let (mock, delayed_tx) = (mock.clone(), delayed_tx.clone());
+                            tokio::spawn(async move {
+                                while !mock.release_buys.load(Ordering::SeqCst) {
+                                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                                }
+                                mock.announce_buy(&account_of(&mock, contract_id), contract_id);
+                                let _ = delayed_tx.send(json!({"msg_type": "buy", "buy": {"contract_id": contract_id, "buy_price": price, "transaction_id": contract_id + 1}, "req_id": id}));
+                            });
+                            continue;
+                        }
                         mock.announce_buy(&account, contract_id);
                         vec![json!({"msg_type": "buy", "buy": {"contract_id": contract_id, "buy_price": price, "transaction_id": contract_id + 1}, "req_id": id})]
                     }
                 } else if request.get("portfolio").is_some() {
-                    vec![json!({"msg_type": "portfolio", "portfolio": {"contracts": mock.rows(&account, false)}, "req_id": id})]
+                    let reply = json!({"msg_type": "portfolio", "portfolio": {"contracts": mock.rows(&account, false)}, "req_id": id});
+                    if mock.hold_searches.load(Ordering::SeqCst) {
+                        let (mock, delayed_tx) = (mock.clone(), delayed_tx.clone());
+                        tokio::spawn(async move {
+                            while mock.hold_searches.load(Ordering::SeqCst) {
+                                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                            }
+                            let _ = delayed_tx.send(reply);
+                        });
+                        vec![]
+                    } else {
+                        vec![reply]
+                    }
                 } else if request.get("profit_table").is_some() {
                     let rows = mock.rows(&account, true);
                     vec![json!({"msg_type": "profit_table", "profit_table": {"count": rows.len(), "transactions": rows}, "req_id": id})]

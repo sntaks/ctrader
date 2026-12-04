@@ -380,8 +380,11 @@ impl Engine {
                 }
             }
             Input::Resume => {
-                if let Some(run) = self.active() {
-                    run.session.resume();
+                if let Some(run) = self.active()
+                    && run.session.resume()
+                {
+                    // Results from the pause still being looked up never reach the new log.
+                    run.outcomes.mute_queued();
                 }
             }
             other => {
@@ -690,8 +693,10 @@ impl Engine {
 
     fn flush_outcomes(&mut self) {
         let run = self.run.as_mut().expect("active run");
-        for outcome in run.outcomes.drain_ready() {
-            run.session.on_master_outcome(outcome.win);
+        for (outcome, muted) in run.outcomes.drain_ready_marked() {
+            if !muted {
+                run.session.on_master_outcome(outcome.win);
+            }
             self.sink.master_outcome(&outcome);
         }
     }
@@ -1014,15 +1019,9 @@ impl Engine {
         };
 
         match result {
-            // Tied to another match while this search ran: search again, skipping it.
-            Ok(Some(_)) if claimed_meanwhile => {
-                copy.reconcile_misses += 1;
-                if copy.reconcile_misses < delays.len() {
-                    run.reconcile_queue.push_back(match_id);
-                } else {
-                    self.fail(&match_id, NOTHING_FOUND.into());
-                }
-            }
+            // Tied to another match while this search ran: search again now, skipping it. Not a
+            // miss: the contract found may be one of many, and this one may well be open.
+            Ok(Some(_)) if claimed_meanwhile => run.reconcile_queue.push_back(match_id),
             // A buy just like this one still waits for its answer, and the contract found may be
             // its own: look again once that answer is in.
             Ok(Some(_)) if twin_waiting => self.later(Input::Reconcile(match_id), delays[0]),
