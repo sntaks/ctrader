@@ -1,9 +1,9 @@
 <script lang="ts">
   import { onDestroy, onMount } from "svelte";
-  import { commands, events, type DashboardSummary, type PeriodStats, type StopReason } from "../lib/bindings";
+  import { commands, events, type DashboardSummary, type PeriodStats } from "../lib/bindings";
   import { connections, errorMessage, formatMoney } from "../lib/connections.svelte";
   import { dayTime, signedMoney } from "../lib/format";
-  import { stopWording } from "../lib/stopReason";
+  import { sessionEndWording } from "../lib/stopReason";
 
   let summary = $state<DashboardSummary | null>(null);
   let error = $state("");
@@ -59,7 +59,7 @@
 
   function reason(code: string | null, profit: number | null) {
     if (code == null) return "—";
-    return code in stopWording ? stopWording[code as StopReason](profit) : code;
+    return sessionEndWording(code, profit);
   }
 </script>
 
