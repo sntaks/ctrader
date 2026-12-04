@@ -7,6 +7,8 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
+use serde::Serialize;
+use specta::Type;
 
 use crate::engine::outcomes::Outcome;
 use crate::engine::runner::{MatchRecord, MatchStatus, SessionStart};
@@ -69,6 +71,37 @@ const MATCH_COLUMNS: &str = "m.match_id, m.matched_at, m.master_contract_id, m.s
 
 /// Unfinished statuses: the trade may still be open on Deriv.
 const UNSETTLED: &str = "('buySent', 'buyUnknown', 'open')";
+
+const DAY_MS: i64 = 86_400_000;
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct PeriodStats {
+    pub trades: u32,
+    pub wins: u32,
+    pub losses: u32,
+    pub profit: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionRow {
+    /// A number, not `i64`: specta refuses BigInt types.
+    pub id: f64,
+    pub started_at: f64,
+    pub ended_at: Option<f64>,
+    pub stop_reason: Option<String>,
+    pub trades: u32,
+    pub profit: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct DashboardSummary {
+    pub today: PeriodStats,
+    pub all_time: PeriodStats,
+    pub recent_sessions: Vec<SessionRow>,
+}
 
 #[derive(Clone)]
 pub struct History(Arc<Mutex<Connection>>);
@@ -137,6 +170,52 @@ impl History {
             params![now_ms, enum_text(&reason), session_id],
         )?;
         Ok(())
+    }
+
+    /// Won and lost copies only. "Today" is the GMT day containing `now_ms`.
+    pub fn summary(&self, now_ms: i64, recent: usize) -> rusqlite::Result<DashboardSummary> {
+        let conn = self.conn();
+        let day_start = now_ms.div_euclid(DAY_MS) * DAY_MS;
+        let period = |since: i64| -> rusqlite::Result<PeriodStats> {
+            conn.query_row(
+                "SELECT COUNT(*), COALESCE(SUM(status = 'won'), 0), COALESCE(SUM(status = 'lost'), 0),
+                        COALESCE(SUM(profit), 0.0)
+                 FROM match_events WHERE status IN ('won', 'lost') AND matched_at >= ?1",
+                params![since],
+                |row| {
+                    Ok(PeriodStats {
+                        trades: row.get(0)?,
+                        wins: row.get(1)?,
+                        losses: row.get(2)?,
+                        profit: row.get(3)?,
+                    })
+                },
+            )
+        };
+        let mut statement = conn.prepare(
+            "SELECT s.id, s.started_at, s.ended_at, s.stop_reason,
+                    COUNT(m.id), COALESCE(SUM(m.profit), 0.0)
+             FROM sessions s
+             LEFT JOIN match_events m ON m.session_id = s.id AND m.status IN ('won', 'lost')
+             GROUP BY s.id ORDER BY s.started_at DESC, s.id DESC LIMIT ?1",
+        )?;
+        let recent_sessions = statement
+            .query_map(params![recent as i64], |row| {
+                Ok(SessionRow {
+                    id: row.get::<_, i64>(0)? as f64,
+                    started_at: row.get::<_, i64>(1)? as f64,
+                    ended_at: row.get::<_, Option<i64>>(2)?.map(|v| v as f64),
+                    stop_reason: row.get(3)?,
+                    trades: row.get(4)?,
+                    profit: row.get(5)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(DashboardSummary {
+            today: period(day_start)?,
+            all_time: period(i64::MIN)?,
+            recent_sessions,
+        })
     }
 
     pub fn record_outcome(
@@ -423,6 +502,33 @@ mod tests {
             barrier: None,
             longcode: None,
         }
+    }
+
+    #[test]
+    fn summary_counts_today_in_gmt() {
+        let history = History::open_in_memory().unwrap();
+        let id = history.start_session(&start("F1"), 0).unwrap();
+        let now = 3 * DAY_MS + 12 * 3_600_000;
+        let mut yesterday = record("yesterday", MatchStatus::Won);
+        yesterday.matched_at = (3 * DAY_MS - 60_000) as f64;
+        yesterday.profit = Some(0.9);
+        let mut today = record("today", MatchStatus::Lost);
+        today.matched_at = (3 * DAY_MS + 60_000) as f64;
+        today.profit = Some(-1.0);
+        let mut open = record("open", MatchStatus::Open);
+        open.matched_at = (3 * DAY_MS + 120_000) as f64;
+        for r in [&yesterday, &today, &open] {
+            history.upsert_match(id, r, now).unwrap();
+        }
+
+        let summary = history.summary(now, 10).unwrap();
+        assert_eq!(summary.today.trades, 1);
+        assert_eq!(summary.today.losses, 1);
+        assert_eq!(summary.all_time.trades, 2);
+        assert_eq!(summary.all_time.wins, 1);
+        assert!((summary.all_time.profit - -0.1).abs() < 1e-9);
+        assert_eq!(summary.recent_sessions.len(), 1);
+        assert_eq!(summary.recent_sessions[0].trades, 2);
     }
 
     #[test]

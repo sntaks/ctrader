@@ -36,6 +36,9 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
             commands::load_settings,
             commands::start_session,
             commands::stop_session,
+            commands::pause,
+            commands::resume,
+            commands::dashboard_summary,
             commands::engine_state,
             commands::match_history,
             commands::export_csv,
@@ -48,6 +51,7 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
             events::EngineChanged,
             events::MatchChanged,
             events::CloseBlocked,
+            events::SessionStopped,
         ])
 }
 
@@ -113,6 +117,7 @@ pub fn run() {
                 history: history.clone(),
                 quit: quit.clone(),
                 session_id: None,
+                stopped: None,
             };
             let limiter = Arc::new(RateLimiter::new(TRADE_BUCKET_PER_MINUTE));
             let engine = {

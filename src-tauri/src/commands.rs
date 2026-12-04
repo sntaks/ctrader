@@ -15,7 +15,8 @@ use crate::engine::runner::{EngineHandle, EngineSnapshot, MatchRecord, StartErro
 use crate::engine::session::{FieldError, SessionSettings};
 use crate::events::{ConnectionState, ConnectionStatus};
 use crate::role::Role;
-use crate::store::db::History;
+use crate::recovery::now_millis;
+use crate::store::db::{DashboardSummary, History};
 use crate::store::settings;
 
 #[derive(Serialize, Type)]
@@ -206,6 +207,28 @@ pub async fn start_session(
 #[specta::specta]
 pub fn stop_session(engine: State<'_, EngineHandle>) {
     engine.stop();
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn pause(engine: State<'_, EngineHandle>) -> Result<(), String> {
+    engine.pause();
+    Ok(())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn resume(engine: State<'_, EngineHandle>) -> Result<(), String> {
+    engine.resume();
+    Ok(())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn dashboard_summary(history: State<'_, History>) -> Result<DashboardSummary, String> {
+    history
+        .summary(now_millis(), 10)
+        .map_err(|e| format!("could not read the history: {e}"))
 }
 
 #[tauri::command]
