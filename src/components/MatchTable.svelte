@@ -1,6 +1,7 @@
 <script lang="ts">
   import type { MatchRecord } from "../lib/bindings";
   import { engine } from "../lib/engine.svelte";
+  import { dayTime as time, signedMoney as money } from "../lib/format";
 
   const result: Record<MatchRecord["status"], [string, string]> = {
     buySent: ["Buying", "text-muted"],
@@ -10,16 +11,7 @@
     lost: ["Lost", "text-loss"],
     buyFailed: ["Not bought", "text-loss"],
   };
-  /** Time only for today's trades; older ones get their date too. */
-  function time(ms: number | null) {
-    if (!ms) return "";
-    const at = new Date(ms);
-    return at.toDateString() === new Date().toDateString()
-      ? at.toLocaleTimeString()
-      : at.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
-  }
   const dash = "—";
-  const money = (n: number | null | undefined) => (n == null ? "" : `${n > 0 ? "+" : ""}${n.toFixed(2)}`);
 </script>
 
 <div class="overflow-x-auto">

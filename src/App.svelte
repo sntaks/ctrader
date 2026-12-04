@@ -1,5 +1,6 @@
 <script lang="ts">
   import CloseDialog from "./components/CloseDialog.svelte";
+  import Dashboard from "./components/Dashboard.svelte";
   import LogStrip from "./components/LogStrip.svelte";
   import MatchTable from "./components/MatchTable.svelte";
   import Onboarding from "./components/Onboarding.svelte";
@@ -89,9 +90,7 @@
       </main>
     </div>
   {:else}
-    <main class="min-w-0 flex-1 overflow-y-auto px-8 py-7">
-      <h2 class="text-lg font-semibold">Dashboard</h2>
-    </main>
+    <Dashboard />
   {/if}
 </div>
 
