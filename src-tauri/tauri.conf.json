@@ -37,6 +37,9 @@
     "shortDescription": "Pattern-based Deriv copy trader",
     "category": "Finance",
     "windows": {
+      "wix": {
+        "upgradeCode": "1a798995-d01b-55bd-8c17-5e900d94dc40"
+      },
       "webviewInstallMode": {
         "type": "downloadBootstrapper"
       }
