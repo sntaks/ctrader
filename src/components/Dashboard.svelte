@@ -10,17 +10,33 @@
   let unlisten: (() => void) | undefined;
   let destroyed = false;
 
+  /** Results are per follower account, so demo and real money never mix. */
+  const account = $derived(connections.follower.accountId);
+  const currency = $derived(summary?.currency ?? connections.follower.currency ?? "");
+
   async function refresh() {
+    const asked = account;
+    if (!asked) {
+      summary = null;
+      error = "";
+      return;
+    }
     try {
-      summary = await commands.dashboardSummary();
+      const result = await commands.dashboardSummary(asked);
+      if (asked !== account) return;
+      summary = result;
       error = "";
     } catch (e) {
-      error = errorMessage(e);
+      if (asked === account) error = errorMessage(e);
     }
   }
 
-  onMount(() => {
+  $effect(() => {
+    void account;
     refresh();
+  });
+
+  onMount(() => {
     events.matchChanged
       .listen(({ payload }) => {
         if (payload.status === "won" || payload.status === "lost") refresh();
@@ -63,7 +79,9 @@
     </dl>
   </section>
 
-  {#if summary}
+  {#if !account}
+    <p class="text-sm text-muted">Choose a follower account to see its results.</p>
+  {:else if summary}
     <section class="space-y-2" aria-labelledby="results-title">
       <h3 id="results-title" class="text-sm font-semibold">Results</h3>
       <div class="flex flex-wrap gap-x-12 gap-y-4">
@@ -71,7 +89,7 @@
           <dl class="flex flex-wrap gap-x-8 gap-y-2">
             <div>
               <dt class="hint">{label} profit</dt>
-              <dd class="font-mono text-xl {tone(s.profit)}">{signedMoney(s.profit ?? 0)}</dd>
+              <dd class="font-mono text-xl {tone(s.profit)}">{signedMoney(s.profit ?? 0)} <span class="text-sm text-muted">{currency}</span></dd>
             </div>
             <div>
               <dt class="hint">Win rate</dt>
@@ -96,7 +114,7 @@
               <th class="pr-3 font-normal">Length</th>
               <th class="pr-3 font-normal">Stop reason</th>
               <th class="pr-3 text-right font-normal">Trades</th>
-              <th class="text-right font-normal">Profit</th>
+              <th class="text-right font-normal">Profit{currency ? ` (${currency})` : ""}</th>
             </tr>
           </thead>
           <tbody>

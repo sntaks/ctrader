@@ -98,6 +98,8 @@ pub struct SessionRow {
 #[derive(Debug, Clone, PartialEq, Serialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct DashboardSummary {
+    /// The currency of the account's latest session; `None` before its first session.
+    pub currency: Option<String>,
     pub today: PeriodStats,
     pub all_time: PeriodStats,
     pub recent_sessions: Vec<SessionRow>,
@@ -172,16 +174,23 @@ impl History {
         Ok(())
     }
 
-    /// Won and lost copies only. "Today" is the GMT day containing `now_ms`.
-    pub fn summary(&self, now_ms: i64, recent: usize) -> rusqlite::Result<DashboardSummary> {
+    /// One follower account's won and lost copies, so demo and real money never mix. "Today" is
+    /// the GMT day containing `now_ms`.
+    pub fn summary(
+        &self,
+        follower_account: &str,
+        now_ms: i64,
+        recent: usize,
+    ) -> rusqlite::Result<DashboardSummary> {
         let conn = self.conn();
         let day_start = now_ms.div_euclid(DAY_MS) * DAY_MS;
         let period = |since: i64| -> rusqlite::Result<PeriodStats> {
             conn.query_row(
-                "SELECT COUNT(*), COALESCE(SUM(status = 'won'), 0), COALESCE(SUM(status = 'lost'), 0),
-                        COALESCE(SUM(profit), 0.0)
-                 FROM match_events WHERE status IN ('won', 'lost') AND matched_at >= ?1",
-                params![since],
+                "SELECT COUNT(*), COALESCE(SUM(m.status = 'won'), 0), COALESCE(SUM(m.status = 'lost'), 0),
+                        COALESCE(SUM(m.profit), 0.0)
+                 FROM match_events m JOIN sessions s ON s.id = m.session_id
+                 WHERE s.follower_account = ?2 AND m.status IN ('won', 'lost') AND m.matched_at >= ?1",
+                params![since, follower_account],
                 |row| {
                     Ok(PeriodStats {
                         trades: row.get(0)?,
@@ -197,10 +206,11 @@ impl History {
                     COUNT(m.id), COALESCE(SUM(m.profit), 0.0)
              FROM sessions s
              LEFT JOIN match_events m ON m.session_id = s.id AND m.status IN ('won', 'lost')
+             WHERE s.follower_account = ?2
              GROUP BY s.id ORDER BY s.started_at DESC, s.id DESC LIMIT ?1",
         )?;
         let recent_sessions = statement
-            .query_map(params![recent as i64], |row| {
+            .query_map(params![recent as i64, follower_account], |row| {
                 Ok(SessionRow {
                     id: row.get::<_, i64>(0)? as f64,
                     started_at: row.get::<_, i64>(1)? as f64,
@@ -211,7 +221,16 @@ impl History {
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
+        let currency = conn
+            .query_row(
+                "SELECT currency FROM sessions WHERE follower_account = ?1
+                 ORDER BY started_at DESC, id DESC LIMIT 1",
+                [follower_account],
+                |row| row.get(0),
+            )
+            .optional()?;
         Ok(DashboardSummary {
+            currency,
             today: period(day_start)?,
             all_time: period(i64::MIN)?,
             recent_sessions,
@@ -521,7 +540,7 @@ mod tests {
             history.upsert_match(id, r, now).unwrap();
         }
 
-        let summary = history.summary(now, 10).unwrap();
+        let summary = history.summary("F1", now, 10).unwrap();
         assert_eq!(summary.today.trades, 1);
         assert_eq!(summary.today.losses, 1);
         assert_eq!(summary.all_time.trades, 2);
@@ -529,6 +548,60 @@ mod tests {
         assert!((summary.all_time.profit - -0.1).abs() < 1e-9);
         assert_eq!(summary.recent_sessions.len(), 1);
         assert_eq!(summary.recent_sessions[0].trades, 2);
+    }
+
+    #[test]
+    fn summary_covers_only_the_chosen_follower_account() {
+        let history = History::open_in_memory().unwrap();
+        let first = history.start_session(&start("F1"), 1_000).unwrap();
+        let idle = history.start_session(&start("F1"), 2_000).unwrap();
+        let latest = history.start_session(&start("F1"), 3_000).unwrap();
+        let mut demo = start("F2");
+        demo.currency = "EUR".into();
+        let other = history.start_session(&demo, 4_000).unwrap();
+        let settled = |id: &str, status, profit| {
+            let mut r = record(id, status);
+            r.profit = Some(profit);
+            r
+        };
+        history
+            .upsert_match(first, &settled("a", MatchStatus::Won, 0.9), 1)
+            .unwrap();
+        history
+            .upsert_match(latest, &settled("b", MatchStatus::Lost, -1.0), 1)
+            .unwrap();
+        history
+            .upsert_match(other, &settled("demo", MatchStatus::Won, 50.0), 1)
+            .unwrap();
+
+        let summary = history.summary("F1", 0, 2).unwrap();
+        assert_eq!(summary.currency.as_deref(), Some("USD"));
+        assert_eq!(
+            (summary.all_time.trades, summary.all_time.wins, summary.all_time.losses),
+            (2, 1, 1)
+        );
+        assert!((summary.all_time.profit - -0.1).abs() < 1e-9);
+        assert_eq!(summary.today, summary.all_time, "all matched on day 0");
+        let recent: Vec<(f64, u32)> = summary
+            .recent_sessions
+            .iter()
+            .map(|s| (s.id, s.trades))
+            .collect();
+        assert_eq!(
+            recent,
+            [(latest as f64, 1), (idle as f64, 0)],
+            "newest first, zero-trade sessions kept, limited"
+        );
+
+        let other_account = history.summary("F2", 0, 10).unwrap();
+        assert_eq!(other_account.currency.as_deref(), Some("EUR"));
+        assert_eq!(other_account.all_time.profit, 50.0);
+        assert_eq!(other_account.recent_sessions.len(), 1);
+
+        let unknown = history.summary("NONE", 0, 10).unwrap();
+        assert_eq!(unknown.currency, None);
+        assert_eq!(unknown.all_time, PeriodStats::default());
+        assert!(unknown.recent_sessions.is_empty());
     }
 
     #[test]

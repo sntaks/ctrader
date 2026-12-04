@@ -17,7 +17,7 @@ export const commands = {
 	stopSession: (options?: InvokeOptions) => __TAURI_INVOKE<void>("stop_session", undefined, options),
 	pause: (options?: InvokeOptions) => __TAURI_INVOKE<null>("pause", undefined, options),
 	resume: (options?: InvokeOptions) => __TAURI_INVOKE<null>("resume", undefined, options),
-	dashboardSummary: (options?: InvokeOptions) => __TAURI_INVOKE<DashboardSummary_Serialize>("dashboard_summary", undefined, options),
+	dashboardSummary: (followerAccount: string, options?: InvokeOptions) => __TAURI_INVOKE<DashboardSummary_Serialize>("dashboard_summary", { followerAccount }, options),
 	engineState: (options?: InvokeOptions) => __TAURI_INVOKE<EngineSnapshot_Serialize | null>("engine_state", undefined, options),
 	matchHistory: (options?: InvokeOptions) => __TAURI_INVOKE<MatchRecord_Serialize[]>("match_history", undefined, options),
 	/**  Ask where to save, then write every copied trade there. `None` when the user cancels. */
@@ -101,12 +101,16 @@ export type ConnectionStatus = "noToken" | "noAccount" | "connecting" | "connect
 export type DashboardSummary = DashboardSummary_Serialize | DashboardSummary_Deserialize;
 
 export type DashboardSummary_Deserialize = {
+	/**  The currency of the account's latest session; `None` before its first session. */
+	currency?: string | null,
 	today: PeriodStats,
 	allTime: PeriodStats,
 	recentSessions: SessionRow_Deserialize[],
 };
 
 export type DashboardSummary_Serialize = {
+	/**  The currency of the account's latest session; `None` before its first session. */
+	currency: string | null,
 	today: PeriodStats,
 	allTime: PeriodStats,
 	recentSessions: SessionRow_Serialize[],

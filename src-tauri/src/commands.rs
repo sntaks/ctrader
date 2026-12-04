@@ -225,9 +225,12 @@ pub async fn resume(engine: State<'_, EngineHandle>) -> Result<(), String> {
 
 #[tauri::command]
 #[specta::specta]
-pub async fn dashboard_summary(history: State<'_, History>) -> Result<DashboardSummary, String> {
+pub async fn dashboard_summary(
+    history: State<'_, History>,
+    follower_account: String,
+) -> Result<DashboardSummary, String> {
     history
-        .summary(now_millis(), 10)
+        .summary(&follower_account, now_millis(), 10)
         .map_err(|e| format!("could not read the history: {e}"))
 }
 
