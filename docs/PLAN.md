@@ -145,6 +145,7 @@ File: `<app data dir>/history.sqlite3`. WAL with `synchronous = FULL`, so the ro
 ### Recovery of unfinished trades (M6)
 When the follower connects, rows still `buySent`, `buyUnknown` or `open` from **ended** sessions on **the same follower account** are looked up again. Recovery only reads; it never buys or sells.
 - No contract id: search `portfolio`, then `profit_table`, using the same matcher as the engine's reconcile (symbol, type, stake, bought after the match), skipping contracts already tied to another match. If found, the row becomes `open`. If not, it becomes `buyFailed` ("app closed before Deriv confirmed this buy").
+- A live buy of the running session with the same symbol, type and stake that is still unresolved (registered in the shared `Claims` before it is sent) makes recovery defer that row untouched until the next follower connect: the contract found may be the live buy's own. If saving a tied row fails, its claim is released.
 - With a contract id: a one-off `proposal_open_contract`. A sold contract settles the row (profit ≤ 0 is a loss). An unsold one is checked again after its `date_expiry` (at most every 30 s) while the app runs, or on the next launch.
 - Rows of another follower account are left untouched until that account is connected again.
 

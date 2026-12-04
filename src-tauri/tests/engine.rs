@@ -1073,3 +1073,110 @@ async fn derivs_buy_answer_wins_over_a_recovery_claim() {
     assert_eq!(open.follower_contract_id, Some(bought.to_string()));
     assert_eq!(h.mock.received_of("buy"), 1, "never re-sent");
 }
+
+#[tokio::test]
+async fn recovery_defers_while_a_matching_live_buy_is_unresolved() {
+    use deriv_copy_trader_lib::recovery::Recovery;
+    use deriv_copy_trader_lib::store::db::History;
+
+    let claims = Claims::default();
+    let (mut h, started) = launch_on(
+        mock_deriv::start().await,
+        settings("1"),
+        false,
+        engine_config(&[300, 400, 500]),
+        claims.clone(),
+    )
+    .await;
+    started.expect("session starts");
+
+    // An earlier session on this follower left a buy just like the live one unconfirmed.
+    let history = History::open_in_memory().unwrap();
+    let session = history
+        .start_session(
+            &SessionStart {
+                settings: SessionSettings::default(),
+                master_account: mock_deriv::MASTER.into(),
+                follower_account: mock_deriv::FOLLOWER.into(),
+                currency: "USD".into(),
+            },
+            0,
+        )
+        .unwrap();
+    let earlier = MatchRecord {
+        match_id: "earlier".into(),
+        matched_at: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as f64,
+        master_contract_id: "1".into(),
+        symbol: "R_50".into(),
+        contract_type: "DIGITEVEN".into(),
+        log_snapshot: "1".into(),
+        pattern: "1".into(),
+        stake: 1.0,
+        status: MatchStatus::BuySent,
+        follower_contract_id: None,
+        profit: None,
+        message: None,
+        payout: None,
+        duration: None,
+        duration_unit: None,
+        barrier: None,
+        longcode: None,
+    };
+    history.upsert_match(session, &earlier, 0).unwrap();
+    history.close_unfinished_sessions(1).unwrap();
+
+    // The live buy opens a contract but its answer carries no ID: it waits for a search.
+    *h.mock.buy_mode.lock().unwrap() = BuyMode::NoContractId { open: true };
+    h.trigger_match().await;
+    let live = h
+        .match_where(|m| m.status == MatchStatus::BuyUnknown, "live buy unknown")
+        .await;
+    let live_contract = h.mock.follower_contracts()[0];
+
+    // The follower reconnects and recovery runs before the live search.
+    let (recovery_client, mut events) = ClientHandle::spawn(
+        RestClient::new(DerivConfig {
+            rest_base: h.mock.base(),
+            app_id: Some(mock_deriv::APP_ID.into()),
+        }),
+        mock_deriv::TOKEN.into(),
+        mock_deriv::FOLLOWER.into(),
+        config(),
+    );
+    tokio::spawn(async move { while events.recv().await.is_some() {} });
+    let recovery = Recovery::new(
+        history.clone(),
+        Arc::new(RateLimiter::new(80)),
+        claims.clone(),
+        Arc::new(|_| {}),
+        Duration::from_millis(100),
+    );
+    // Had recovery tied the live contract, it would wait here for it to settle.
+    timeout(Duration::from_secs(3), recovery.run(&recovery_client))
+        .await
+        .expect("recovery leaves the live buy's contract alone")
+        .unwrap();
+
+    let open = h
+        .match_where(
+            |m| m.match_id == live.match_id && m.status != MatchStatus::BuyUnknown,
+            "live copy resolved",
+        )
+        .await;
+    assert_eq!(
+        (open.status, open.follower_contract_id),
+        (MatchStatus::Open, Some(live_contract.to_string()))
+    );
+    h.none_open_within(200, "nothing else opens").await;
+    assert_eq!(h.engine.snapshot().await.unwrap().open_count, 1);
+
+    let earlier = history.find_match("earlier").unwrap().unwrap();
+    assert_eq!(
+        (earlier.status, earlier.follower_contract_id),
+        (MatchStatus::BuySent, None)
+    );
+    assert_eq!(h.mock.received_of("buy"), 1, "never re-sent");
+}

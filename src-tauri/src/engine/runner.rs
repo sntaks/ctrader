@@ -29,7 +29,7 @@ use crate::role::Role;
 const RECONCILE_SLACK_SECS: u64 = 10;
 /// A buy's contract starts within this long of the search's `since` (slack plus the request
 /// timeout, with room to spare). Anything later is another trade on the account.
-const BUY_WINDOW_SECS: u64 = 120;
+pub(crate) const BUY_WINDOW_SECS: u64 = 120;
 
 /// Unix seconds now.
 pub type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
@@ -695,6 +695,11 @@ impl Engine {
                 reconcile_errors: 0,
             },
         );
+        self.claims.buy_pending(
+            &order.match_id,
+            BoughtContract::of_order(&order),
+            (self.config.clock)(),
+        );
         self.spawn_buy(order);
     }
 
@@ -935,6 +940,7 @@ impl Engine {
             tracing::error!(%match_id, %contract_id, "Deriv answered this buy with a contract recovery had tied to an earlier match; tracking it here");
         }
         run.session.on_buy_accepted(match_id, contract_id.clone());
+        self.claims.buy_resolved(match_id);
         tracing::info!(%match_id, %contract_id, "follower contract open");
         run.reconcile_queue.retain(|id| id != match_id);
         self.update(match_id, |record| {
@@ -1199,6 +1205,7 @@ impl Engine {
         let run = self.run.as_mut().expect("active run");
         run.open.remove(match_id);
         run.reconcile_queue.retain(|id| id != match_id);
+        self.claims.buy_resolved(match_id);
     }
 
     /// Stop the session because a connection is gone for good.
@@ -1211,6 +1218,8 @@ impl Engine {
         run.session.abort(StopReason::ConnectionLost);
         let unfinished: Vec<String> = run.open.keys().cloned().collect();
         for match_id in unfinished {
+            // No answer reaches a stopped session: recovery takes these over.
+            self.claims.buy_resolved(&match_id);
             self.update(&match_id, |record| {
                 record.message = Some(
                     "The session stopped before this trade finished. It still settles on Deriv; check the follower account."
@@ -1384,31 +1393,32 @@ fn fill_details(record: &mut MatchRecord, source: &Value) {
 }
 
 /// What a buy would have opened on the follower account.
-pub struct BoughtContract<'a> {
-    pub symbol: &'a str,
-    pub contract_type: &'a str,
+#[derive(Debug, Clone)]
+pub struct BoughtContract {
+    pub symbol: String,
+    pub contract_type: String,
     pub stake: f64,
 }
 
-impl<'a> BoughtContract<'a> {
-    fn of_order(order: &'a MatchOrder) -> Self {
+impl BoughtContract {
+    fn of_order(order: &MatchOrder) -> Self {
         Self {
-            symbol: &order.contract.symbol,
-            contract_type: &order.contract.contract_type,
+            symbol: order.contract.symbol.clone(),
+            contract_type: order.contract.contract_type.clone(),
             stake: order.stake,
         }
     }
 
-    fn same_as(&self, other: &BoughtContract) -> bool {
+    pub(crate) fn same_as(&self, other: &BoughtContract) -> bool {
         self.symbol == other.symbol
             && self.contract_type == other.contract_type
             && (self.stake - other.stake).abs() < 0.01
     }
 
-    pub fn of_record(record: &'a MatchRecord) -> Self {
+    pub fn of_record(record: &MatchRecord) -> Self {
         Self {
-            symbol: &record.symbol,
-            contract_type: &record.contract_type,
+            symbol: record.symbol.clone(),
+            contract_type: record.contract_type.clone(),
             stake: record.stake,
         }
     }
@@ -1419,7 +1429,7 @@ impl<'a> BoughtContract<'a> {
 pub async fn find_bought_contract(
     follower: &ClientHandle,
     limiter: &RateLimiter,
-    wanted: &BoughtContract<'_>,
+    wanted: &BoughtContract,
     since: u64,
     taken: &HashSet<String>,
 ) -> Result<Option<String>, DerivError> {

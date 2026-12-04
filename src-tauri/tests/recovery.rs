@@ -304,3 +304,49 @@ async fn never_ties_a_contract_the_engine_claimed_during_the_search() {
     );
     assert_eq!(mock.received_of("buy") + mock.received_of("proposal"), 0);
 }
+
+#[tokio::test]
+async fn recovery_releases_a_claim_when_its_save_fails() {
+    let mock = mock_deriv::start().await;
+    let held = mock.follower_holds(contract(), 1.0);
+    let path = std::env::temp_dir().join(format!(
+        "recovery-save-fails-{}.db",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let history = History::open(&path).unwrap();
+    let session = history
+        .start_session(
+            &SessionStart {
+                settings: SessionSettings::default(),
+                master_account: mock_deriv::MASTER.into(),
+                follower_account: mock_deriv::FOLLOWER.into(),
+                currency: "USD".into(),
+            },
+            0,
+        )
+        .unwrap();
+    history
+        .upsert_match(session, &record("unconfirmed", MatchStatus::BuySent, None), 0)
+        .unwrap();
+    history.close_unfinished_sessions(1).unwrap();
+    // The disk refuses every later update of a match.
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER refuse BEFORE UPDATE ON match_events BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+        )
+        .unwrap();
+    let client = follower(&mock).await;
+    let claims = Claims::default();
+
+    let result = recovery_sharing(&history, Arc::default(), claims.clone())
+        .run(&client)
+        .await;
+
+    assert!(result.is_err());
+    assert!(!claims.contains(&held.to_string()), "claim released");
+    let _ = std::fs::remove_file(&path);
+}

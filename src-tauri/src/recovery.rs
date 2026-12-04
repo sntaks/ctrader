@@ -11,7 +11,7 @@ use serde_json::json;
 use crate::deriv::limiter::RateLimiter;
 use crate::deriv::messages::number;
 use crate::deriv::{ClientHandle, DerivError};
-use crate::engine::claims::Claims;
+use crate::engine::claims::{Claims, RecoveryClaim};
 use crate::engine::master::contract_profit;
 use crate::engine::runner::{
     BoughtContract, MatchRecord, MatchStatus, find_bought_contract, numeric,
@@ -89,34 +89,43 @@ impl Recovery {
         for mut record in pending {
             if record.follower_contract_id.is_none() {
                 let since = ((record.matched_at / 1000.0) as u64).saturating_sub(SLACK_SECS);
+                let wanted = BoughtContract::of_record(&record);
                 let found = loop {
                     taken.extend(self.claims.all());
-                    let found = find_bought_contract(
-                        follower,
-                        &self.limiter,
-                        &BoughtContract::of_record(&record),
-                        since,
-                        &taken,
-                    )
-                    .await
-                    .map_err(|e| e.to_string())?;
-                    match found {
+                    let found =
+                        find_bought_contract(follower, &self.limiter, &wanted, since, &taken)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                    let Some(contract_id) = found else {
+                        break None;
+                    };
+                    match self.claims.claim_for_recovery(&contract_id, &wanted, since) {
+                        RecoveryClaim::Claimed => break Some(Some(contract_id)),
                         // The engine tied it while this search ran: look again without it.
-                        Some(contract_id) if !self.claims.claim(&contract_id) => {
+                        RecoveryClaim::Taken => {
                             taken.insert(contract_id);
                         }
-                        found => break found,
+                        // It may be a live buy's own contract: never tie it now. The next
+                        // follower connect checks this match again.
+                        RecoveryClaim::Deferred => break Some(None),
                     }
                 };
 
                 match found {
-                    Some(contract_id) => {
+                    Some(None) => {
+                        tracing::info!(match_id = %record.match_id, "a live buy like this one is unresolved; checking again later");
+                        continue;
+                    }
+                    Some(Some(contract_id)) => {
                         tracing::info!(match_id = %record.match_id, %contract_id, "found the contract of an unconfirmed buy");
                         taken.insert(contract_id.clone());
-                        record.follower_contract_id = Some(contract_id);
+                        record.follower_contract_id = Some(contract_id.clone());
                         record.status = MatchStatus::Open;
                         record.message = None;
-                        self.save(&record)?;
+                        if let Err(error) = self.save(&record) {
+                            self.claims.release(&contract_id);
+                            return Err(error);
+                        }
                     }
                     None => {
                         tracing::info!(match_id = %record.match_id, "unconfirmed buy has no contract; marked failed");
