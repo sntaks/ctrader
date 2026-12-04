@@ -127,6 +127,7 @@
           <label class="block space-y-1">
             <span class="text-sm">Max open trades</span>
             <input class="field" type="number" min="1" max="10" step="1" bind:value={s.maxOpenTrades} />
+            {#if fieldError("maxOpenTrades")}<span class="error">{fieldError("maxOpenTrades")}</span>{/if}
           </label>
         {/if}
         {#if needsWaitFinish}

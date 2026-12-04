@@ -53,6 +53,7 @@ function missingNumbers(settings: SessionSettings): FieldError[] {
     ["stake.martingaleAfter", stake.martingaleAfter],
     ["stake.maxMartingale", stake.maxMartingale],
     ["stake.maxCompound", stake.maxCompound],
+    ["maxOpenTrades", settings.maxOpenTrades],
   ];
   return required
     .filter(([, value]) => typeof value !== "number" || !Number.isFinite(value))
