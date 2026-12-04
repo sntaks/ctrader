@@ -35,7 +35,7 @@ PAT token ──REST GET /trading/v1/options/accounts──▶ pick account (dem
                                                    └──────────────────────────────────────┘
 ```
 
-- **One actor owns the session state.** Each Deriv client task forwards parsed events (`MasterBuy`, `MasterSell`, `FollowerBuyAck`, `FollowerPoc`, `Disconnected`, `Reconnected`, `Balance`) into one `mpsc` channel, and requests the engine spawns report back through the same channel. The engine is the only writer of state, so no locks guard trading decisions.
+- **One actor owns the session state.** Each Deriv client task forwards its `ClientEvent`s (`Connecting`, `Connected`, `Disconnected`, `Message`, `Fatal`) into one `mpsc` channel as runner `Input::Client(role, event)`, and the requests the engine spawns report back through the same channel as other `Input` variants (`MasterContract`, `BuyDone`, `Reconciled`, …). The engine is the only writer of state, so no locks guard trading decisions.
 - Each **client task** keeps one socket and handles:
   - a `req_id` counter and a `HashMap<req_id, oneshot::Sender>` for request and response;
   - subscription routing by `msg_type` and `subscription.id`;
@@ -65,11 +65,11 @@ slot:     BuySent ──buy ack──▶ Open ──POC is_sold──▶ Settled
   - a copy is placed only if `trades + open < max_trades` and `losses + open < max_losses`;
   - take-profit and max wins count **settled** trades only.
 - When a limit is reached, the session moves to Stopping: nothing new is copied, open copies finish, and the **first** limit's stop reason is kept.
-- Martingale or compound with Just Follow is a validation error (stakes depend on the previous result, which is unknown while several copies are open).
+- Martingale or compound with Just Follow is a validation error when the stake really follows results (stakes depend on the previous result, which is unknown while several copies are open): not safe mode, not the master's stake, multiplier above 1, and martingale or compound steps above 0 (`StakeSettings::depends_on_results`; the form's lock uses the same condition).
 - **Pause**: the master log keeps recording and open copies keep tracking; nothing new is copied. **Resume** clears the log. Outcomes still queued from the pause are kept out of the log (`mute_queued`) but are still written to the DB.
 
 Never-duplicate rules (decided; they now hold per match):
-1. Each match gets a `match_id` (UUID) and its own slot. The `match_events` row is written as `buy_sent`, with `match_id UNIQUE`, **before** the `buy` goes out. The slot is created and the log is cleared before the order is sent, so one match can only ever buy once.
+1. Each match gets a `match_id` (a random `u64` written as 16 hex digits) and its own slot. The `match_events` row is written as `buy_sent`, with `match_id UNIQUE`, **before** the `buy` goes out. The slot is created and the log is cleared before the order is sent, so one match can only ever buy once.
 2. If the follower socket drops between `buy` and its response, **or the request times out**, the slot becomes `BuyUnknown`. The client still delivers a late `buy` response as a stream message, and reconcile uses it. After reconnecting, the engine reconciles:
    - from the follower `transaction` stream (subscribed all session as a second confirmation path). A stream buy goes to the **oldest** compatible `BuyUnknown` copy (symbol, contract type, stake), and is ignored while an identical `BuySent` copy is still waiting for its own answer;
    - else from `portfolio` / `profit_table` since `sent_at`, matching on symbol, contract type and stake.
@@ -88,12 +88,12 @@ Known differences from Laravel (M3):
 - Copies are tracked per match, so Just Follow can hold several open at once. Laravel allowed one.
 - Limits are reserved at placement (open copies count towards max trades, max losses and the stop-loss budget), where Laravel checked settled results only.
 - Resume clears the log, so outcomes recorded during a pause never trigger a copy. Laravel has no pause.
-- Martingale and compound are locked to Wait Finish. Just Follow with either is a validation error.
+- Martingale and compound are locked to Wait Finish whenever they would change the stake. Just Follow with either is then a validation error.
 - Once the stop-loss budget left is below the 0.35 minimum stake, the session stops instead of staying armed forever.
 
 ### Shutdown
-- Stop: no new matches. Open follower contracts keep their POC subscriptions until they settle, and the UI shows "finishing N open trades". A stop caused by a limit emits `SessionStopped` when the last copy settles.
-- Window close while a trade is open: a confirm dialog offers "keep tracking in background", "close anyway (contract settles on Deriv; history fills on next launch)" or "cancel".
+- Stop: no new matches. Open follower contracts keep their POC subscriptions until they settle, and the UI shows "finishing N open trades". A stop caused by a limit emits `SessionStopped` when the last copy settles. A connection lost for good (`ConnectionLost`) ends the session at once and also emits `SessionStopped`.
+- Window close while a session runs: a dialog offers "Keep running", "Close now" (only while a trade is open; the contract settles on Deriv and the history fills on next launch) and "Stop and close after they settle" ("Stop and close" when no trade is open).
 - On next launch, rows still marked `open` or `buy_sent` are re-checked with POC or reconciliation.
 
 ## 4. Module layout
@@ -113,8 +113,9 @@ src-tauri/src/
     errors.rs              Deriv code / HTTP → DerivError → user message
     limiter.rs             trade-bucket token bucket + RateLimit cooldown
   engine/
-    mod.rs                 engine handle and commands
-    runner.rs              actor loop: per-match copies, buy, reconcile queue, POC tracking
+    mod.rs                 module declarations only
+    runner.rs              EngineHandle and the actor loop: per-match copies, buy, reconcile queue, POC tracking
+    claims.rs              follower contracts tied to a match, shared by the engine and recovery
     pattern.rs             validate ^[01]{1,20}$, suffix match            (pure, tested)
     contract.rs            port of MasterContractParser                   (pure, tested)
     master.rs              port of MasterStreamProcessor outcome logic    (pure, tested)
@@ -130,7 +131,7 @@ src/                       Svelte 5 + TS + Tailwind v4
 src-tauri/tests/           tokio WS mock (mock_deriv/): otp, buy, POC settle, drop mid-contract, RateLimit
 .github/workflows/build.yml  tauri-action, ubuntu-22.04 + windows-latest
 ```
-The display name is **Shadowtrade**. The bundle identifier and the keyring service stay `com.sntaks.derivcopytrader`, so saved tokens and the app data dir survive the rename. The WiX `upgradeCode` is pinned to its pre-rename value so an MSI upgrade still finds the old install. An NSIS install of the old name sits side by side with the new one.
+The display name is **Shadowtrade**. The bundle identifier and the keyring service stay `com.sntaks.derivcopytrader`, so saved tokens and the app data dir survive the rename. The WiX `upgradeCode` is pinned to its pre-rename value so an MSI upgrade still finds the old install. An NSIS install of the old name sits side by side with the new one. The renamed `productName` may also change the Linux `.deb` package name, so a `.deb` of the old name may install beside the new one too (unverified: not checked against tauri-bundler).
 
 ### SQLite schema (v2)
 File: `<app data dir>/history.sqlite3`. WAL with `synchronous = FULL`, so the row written before a buy survives a power cut. Migrations are numbered by `PRAGMA user_version`.
